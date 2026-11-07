@@ -20,6 +20,7 @@
 
 namespace leveldb {
 
+struct FileMetaData;
 class MemTable;
 class TableCache;
 class Version;
@@ -130,6 +131,25 @@ class DBImpl : public DB {
   Status WriteLevel0Table(MemTable* mem, VersionEdit* edit, Version* base)
       EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
+  // Write the contents of "mem" to a new table file described by *meta.
+  // Releases mutex_ while building.  meta->number is left in
+  // pending_outputs_; the caller must erase it once the file is either
+  // referenced by an installed version or abandoned.
+  Status BuildLevel0Table(MemTable* mem, FileMetaData* meta)
+      EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+
+  // Apply *edit to the VersionSet.  Serializes concurrent installers
+  // (flush thread and compaction thread) with the manifest-writer token,
+  // because VersionSet::LogAndApply() releases mutex_ and does not allow
+  // concurrent callers.
+  Status InstallVersionEdit(VersionEdit* edit) EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+  void AcquireManifestWriter() EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+  void ReleaseManifestWriter() EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+  // Wait until no thread holds the manifest-writer token.
+  void WaitForManifestWriter() EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+
+  bool flush_decoupled() const { return options_.decouple_flush; }
+
   Status MakeRoomForWrite(bool force /* compact even if there is room? */)
       EXCLUSIVE_LOCKS_REQUIRED(mutex_);
   WriteBatch* BuildBatchGroup(Writer** last_writer)
@@ -194,6 +214,16 @@ class DBImpl : public DB {
 
   // Has a background compaction been scheduled or is running?
   bool background_compaction_scheduled_ GUARDED_BY(mutex_);
+
+  // Manifest-writer token (Race 1).  True while some thread is between
+  // choosing the content of a VersionEdit that depends on the current
+  // version and finishing VersionSet::LogAndApply() for it.
+  bool manifest_writer_busy_ GUARDED_BY(mutex_);
+  port::CondVar manifest_writer_cv_ GUARDED_BY(mutex_);
+
+  // True from the moment a major compaction (automatic, manual or trivial
+  // move) picks its inputs until its result is installed (Race 3).
+  bool compaction_in_progress_ GUARDED_BY(mutex_);
 
   ManualCompaction* manual_compaction_ GUARDED_BY(mutex_);
 

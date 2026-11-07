@@ -145,6 +145,15 @@ struct LEVELDB_EXPORT Options {
   // Many applications will benefit from passing the result of
   // NewBloomFilterPolicy() here.
   const FilterPolicy* filter_policy = nullptr;
+
+  // EXPERIMENTAL (flush decoupling): If true, memtable flushes (minor
+  // compactions) run on a dedicated flush thread instead of sharing the
+  // background compaction thread, and major compactions no longer pause
+  // to flush the immutable memtable.  If false, behavior is identical to
+  // upstream LevelDB.
+  //
+  // Default: false
+  bool decouple_flush = false;
 };
 
 // Options that control read operations
