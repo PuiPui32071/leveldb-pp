@@ -306,6 +306,9 @@ class DBTest : public testing::Test {
       case kUncompressed:
         options.compression = kNoCompression;
         break;
+      case kDecoupleFlush:
+        options.decouple_flush = true;
+        break;
       default:
         break;
     }
@@ -562,7 +565,14 @@ class DBTest : public testing::Test {
 
  private:
   // Sequence of option configurations to try
-  enum OptionConfig { kDefault, kReuse, kFilter, kUncompressed, kEnd };
+  enum OptionConfig {
+    kDefault,
+    kReuse,
+    kFilter,
+    kUncompressed,
+    kDecoupleFlush,
+    kEnd
+  };
 
   const FilterPolicy* filter_policy_;
   int option_config_;
