@@ -6,3 +6,6 @@
 # Build directory.
 build/
 out/
+
+# Flush decoupling measurement output (scripts/flush_decoupling/run_2x2.sh).
+results/
