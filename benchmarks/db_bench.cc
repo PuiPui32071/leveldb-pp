@@ -341,6 +341,13 @@ class Stats {
     if (FLAGS_histogram) {
       std::fprintf(stdout, "Microseconds per op:\n%s\n",
                    hist_.ToString().c_str());
+      // One machine-readable line for scripts/flush_decoupling.
+      std::fprintf(stdout,
+                   "Percentiles: P50: %.2f P99: %.2f P99.9: %.2f "
+                   "P99.99: %.2f Max: %.2f\n",
+                   hist_.Percentile(50), hist_.Percentile(99),
+                   hist_.Percentile(99.9), hist_.Percentile(99.99),
+                   hist_.Percentile(100));
     }
     std::fflush(stdout);
   }

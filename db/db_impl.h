@@ -87,6 +87,44 @@ class DBImpl : public DB {
     InternalKey tmp_storage;   // Used to keep track of compaction progress
   };
 
+  // Measurement counters for the flush decoupling evaluation (proposal §6.2).
+  // They are only read by GetProperty("leveldb.flush-decoupling-stats") and
+  // by the summary line written to the info LOG when the DB is closed; they
+  // never influence behavior.  Time is only sampled when a thread actually
+  // has to wait, so the uncontended paths do not call NowMicros().
+  struct WaitStats {
+    uint64_t count = 0;
+    uint64_t micros = 0;
+    void Add(uint64_t m) {
+      count++;
+      micros += m;
+    }
+  };
+  struct InstrumentationStats {
+    // Manifest-writer token: count = times it was busy on arrival,
+    // micros = total time spent waiting for it.
+    WaitStats flush_token;       // Flush thread in CompactMemTable().
+    WaitStats compaction_token;  // Compaction picking or installing.
+    // Level each flush output was installed at (0..kMaxMemCompactLevel).
+    uint64_t flush_level[config::kMaxMemCompactLevel + 1] = {};
+    // Flushes that PickLevelForMemTableOutput() would have pushed below
+    // level-0 but were kept in level-0 because a compaction was running
+    // (Race 3 fix, decoupled mode only).
+    uint64_t flush_forced_l0 = 0;
+    // Writer stalls in MakeRoomForWrite().
+    WaitStats slowdown;       // 1 ms delay at kL0_SlowdownWritesTrigger.
+    WaitStats memtable_full;  // Waiting for imm_ to be flushed.
+    WaitStats l0_stop;        // Waiting at kL0_StopWritesTrigger.
+    // User payload accepted by Write() (WriteBatch contents), the
+    // denominator of write amplification.
+    uint64_t user_bytes = 0;
+    uint64_t user_writes = 0;
+  };
+
+  // Formats instr_ and stats_ as "key=value" pairs separated by `sep`.
+  std::string FormatInstrumentationStats(char sep)
+      EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+
   // Per level compaction stats.  stats_[level] stores the stats for
   // compactions that produced data for the specified "level".
   struct CompactionStats {
@@ -144,10 +182,13 @@ class DBImpl : public DB {
   // because VersionSet::LogAndApply() releases mutex_ and does not allow
   // concurrent callers.
   Status InstallVersionEdit(VersionEdit* edit) EXCLUSIVE_LOCKS_REQUIRED(mutex_);
-  void AcquireManifestWriter() EXCLUSIVE_LOCKS_REQUIRED(mutex_);
   void ReleaseManifestWriter() EXCLUSIVE_LOCKS_REQUIRED(mutex_);
   // Wait until no thread holds the manifest-writer token.
-  void WaitForManifestWriter() EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+  //
+  // Both functions add the time spent waiting for the token (if any) to
+  // *waits (measurement only, see InstrumentationStats).
+  void AcquireManifestWriter(WaitStats* waits) EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+  void WaitForManifestWriter(WaitStats* waits) EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
   bool flush_decoupled() const { return options_.decouple_flush; }
 
@@ -246,6 +287,8 @@ class DBImpl : public DB {
   Status bg_error_ GUARDED_BY(mutex_);
 
   CompactionStats stats_[config::kNumLevels] GUARDED_BY(mutex_);
+
+  InstrumentationStats instr_ GUARDED_BY(mutex_);
 };
 
 // Sanitize db options.  The caller should delete result.info_log if

@@ -171,6 +171,22 @@ class FlushDecouplingTest : public testing::Test {
     return value;
   }
 
+  // Value of one counter of the "leveldb.flush-decoupling-stats" property.
+  uint64_t Stat(const std::string& key) {
+    std::string value;
+    EXPECT_TRUE(db_->GetProperty("leveldb.flush-decoupling-stats", &value));
+    const std::string needle = key + "=";
+    size_t pos = 0;
+    while ((pos = value.find(needle, pos)) != std::string::npos) {
+      if (pos == 0 || value[pos - 1] == '\n') {
+        return std::stoull(value.substr(pos + needle.size()));
+      }
+      pos++;
+    }
+    ADD_FAILURE() << "no counter " << key << " in:\n" << value;
+    return 0;
+  }
+
   // Write each key with value "v-<key>" and flush the memtable.
   void FlushKeys(const std::vector<std::string>& keys) {
     for (const std::string& k : keys) {
@@ -213,8 +229,11 @@ TEST_F(FlushDecouplingTest, FlushDuringCompactionStaysInLevel0) {
   env_.WaitUntilBlocked();
 
   // Flush while the compaction is in flight.
+  EXPECT_EQ(0, Stat("flush_forced_l0"));
   FlushKeys({"g"});
   EXPECT_EQ(1, NumFilesAtLevel(0));
+  // Without the Race 3 rule this flush would have gone to level-2.
+  EXPECT_EQ(1, Stat("flush_forced_l0"));
   EXPECT_EQ(2, NumFilesAtLevel(1));  // Compaction result not installed yet.
 
   env_.OpenGate();
@@ -372,6 +391,36 @@ TEST_F(FlushDecouplingTest, CloseDuringFlush) {
   Open(options);
   for (int i = 0; i < written; i++) {
     ASSERT_EQ(big, Get("k" + std::to_string(i)));
+  }
+}
+
+// Measurement counters (leveldb.flush-decoupling-stats) in both modes.
+TEST_F(FlushDecouplingTest, InstrumentationStats) {
+  for (bool decoupled : {false, true}) {
+    SCOPED_TRACE(decoupled ? "decoupled" : "shared");
+    Options options = DecoupledOptions();
+    options.decouple_flush = decoupled;
+    delete db_;
+    db_ = nullptr;
+    DestroyDB(dbname_, options);
+    Open(options);
+
+    EXPECT_EQ(decoupled ? 1u : 0u, Stat("decoupled"));
+    EXPECT_EQ(0u, Stat("user_writes"));
+
+    FlushKeys({"a", "b"});  // Empty tree: pushed to level-2.
+    FlushKeys({"a"});       // Overlaps level-2: stops at level-1.
+    FlushKeys({"a"});       // Overlaps level-1: level-0.
+    EXPECT_EQ(4u, Stat("user_writes"));
+    EXPECT_GT(Stat("user_bytes"), 4u);
+    EXPECT_EQ(1u, Stat("flush_level0"));
+    EXPECT_EQ(1u, Stat("flush_level1"));
+    EXPECT_EQ(1u, Stat("flush_level2"));
+    EXPECT_EQ(0u, Stat("flush_forced_l0"));
+    EXPECT_EQ(0u, Stat("flush_token_waits"));
+    // Flush output is counted in stats_[level].bytes_written.
+    EXPECT_GT(Stat("L0_bytes_written"), 0u);
+    EXPECT_GT(Stat("L2_bytes_written"), 0u);
   }
 }
 

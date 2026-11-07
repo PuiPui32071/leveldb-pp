@@ -12,6 +12,19 @@ Only the LOG lines LevelDB already writes are used:
   ... Current memtable full; waiting...                              writer waits for imm flush
   ... Too many L0 files; waiting...                                  writer hits L0 stop trigger
 
+and two lines added by the flush decoupling branch (new lines only; the ones
+above are unchanged, so LOGs of the original LevelDB still parse):
+
+  ... Flush #N installed at level-L: files[ a b c ... ]               flush installed
+  ... FlushDecouplingStats: key=value ...                             counters at DB close
+
+The "files[ ... ]" summaries of "Flush #", "compacted to:" and "Moved #"
+give the number of level-0 files after every version change, from which the
+time-weighted L0 metrics are derived.  The FlushDecouplingStats line gives
+manifest-writer token waits, flush output levels, writer stall time and
+per-level bytes (write amplification).  Without these lines (e.g. a LOG from
+the original LevelDB) the corresponding fields are empty.
+
 Every flush is classified by where it starts:
 
   preempting  a major compaction is open on the SAME thread: the flush
@@ -32,6 +45,9 @@ Usage:
   analyze_log.py --json LOG               one JSON object per file
   analyze_log.py --csv LOG [LOG ...]      one CSV row per file (for scripts)
   analyze_log.py --csv --label run1 LOG   add a label column
+  analyze_log.py --bench-out db_bench.out LOG
+                                          add throughput / latency from db_bench
+  analyze_log.py --l0-series out.csv LOG  write (seconds, L0 files) samples
 """
 
 import argparse
@@ -52,6 +68,18 @@ MOVED_RE = re.compile(r"^Moved #\d+ to level-(\d+)")
 MEM_FULL_RE = re.compile(r"^Current memtable full; waiting")
 L0_STOP_RE = re.compile(r"^Too many L0 files; waiting")
 RECOVER_RE = re.compile(r"^Recovering log #")
+FLUSH_INSTALLED_RE = re.compile(r"^Flush #(\d+) installed at level-(\d+)")
+FILES_RE = re.compile(r"files\[ ((?:\d+ )+)\]")
+STATS_RE = re.compile(r"^FlushDecouplingStats: (.*)$")
+
+# db_bench output
+BENCH_RE = re.compile(r"^(\w+)\s+:\s+([\d.]+) micros/op;(?:\s+([\d.]+) MB/s)?")
+PCT_RE = re.compile(r"^Percentiles: (.*)$")
+BUCKET_RE = re.compile(r"^\[\s*([\d.]+),\s*([\d.]+)\s*\)\s+(\d+)\s")
+MINMAX_RE = re.compile(r"^Min: ([\d.]+)\s+Median: [\d.]+\s+Max: ([\d.]+)")
+
+SLOWDOWN_TRIGGER = 8   # config::kL0_SlowdownWritesTrigger
+STOP_TRIGGER = 12      # config::kL0_StopWritesTrigger
 
 
 def parse_time(m):
@@ -83,6 +111,9 @@ def analyze(path):
     l0_stop_waits = 0
     first_ts = last_ts = None
     unparsed = 0
+    l0_samples = []         # (ts, number of level-0 files)
+    flush_installs = 0      # "Flush #N installed" lines
+    counters = None         # FlushDecouplingStats key -> int (last line wins)
 
     with open(path, "r", errors="replace") as f:
         for raw in f:
@@ -97,6 +128,21 @@ def analyze(path):
                 first_ts = ts
             last_ts = ts
 
+            if FLUSH_INSTALLED_RE.match(msg):
+                flush_installs += 1
+            fm = FILES_RE.search(msg)
+            if fm and (msg.startswith("compacted to:") or
+                       msg.startswith("Moved #") or
+                       FLUSH_INSTALLED_RE.match(msg)):
+                l0_samples.append((ts, int(fm.group(1).split()[0])))
+            sm = STATS_RE.match(msg)
+            if sm:
+                counters = {}
+                for kv in sm.group(1).split():
+                    k, _, v = kv.partition("=")
+                    if v.isdigit():
+                        counters[k] = int(v)
+                continue
             if RECOVER_RE.match(msg):
                 recovering.add(thread)
                 continue
@@ -203,7 +249,15 @@ def analyze(path):
     def pct(a, b):
         return 100.0 * a / b if b > 0 else 0.0
 
-    return {
+    # Without "Flush #N installed" lines (original LevelDB) the L0 count is
+    # only sampled when compactions finish, i.e. right after L0 shrank, which
+    # biases it low.  Report nothing rather than a misleading number.
+    if flush_installs == 0:
+        l0_samples = []
+    l0 = l0_metrics(l0_samples, first_ts, last_ts)
+    derived = derived_from_counters(counters, span, per_level)
+
+    result = {
         "file": path,
         "span_sec": span,
         "flushes": n_flush,
@@ -235,7 +289,145 @@ def analyze(path):
         "unclosed_flushes": len(flushes) - len(done_flushes),
         "unclosed_compactions": len(compactions) - len(done_compactions),
         "unparsed_lines": unparsed,
+        "l0_samples": l0_samples,
+        "counters": counters,
     }
+    result.update(l0)
+    result.update(derived)
+    return result
+
+
+def l0_metrics(samples, first_ts, last_ts):
+    """Time-weighted level-0 file count.  The count is a step function that
+    changes at every logged version change; before the first sample it is
+    unknown, so the metrics cover [first sample, end of LOG]."""
+    out = {"l0_avg_files": None, "l0_max_files": None,
+           "l0_pct_time_ge_slowdown": None, "l0_pct_time_ge_stop": None}
+    if not samples or last_ts is None:
+        return out
+    total = area = ge_slow = ge_stop = 0.0
+    for i, (ts, n) in enumerate(samples):
+        end = samples[i + 1][0] if i + 1 < len(samples) else last_ts
+        d = max(0.0, end - ts)
+        total += d
+        area += d * n
+        if n >= SLOWDOWN_TRIGGER:
+            ge_slow += d
+        if n >= STOP_TRIGGER:
+            ge_stop += d
+    out["l0_max_files"] = max(n for _, n in samples)
+    if total > 0:
+        out["l0_avg_files"] = area / total
+        out["l0_pct_time_ge_slowdown"] = 100.0 * ge_slow / total
+        out["l0_pct_time_ge_stop"] = 100.0 * ge_stop / total
+    return out
+
+
+def derived_from_counters(c, span, per_level):
+    keys = ["user_mb", "write_amplification", "flush_level0", "flush_level1",
+            "flush_level2", "flush_forced_l0", "flush_token_waits",
+            "flush_token_wait_sec", "compaction_token_waits",
+            "compaction_token_wait_sec", "token_wait_pct_of_span",
+            "slowdown_count", "slowdown_sec", "slowdown_pct_of_span",
+            "memtable_full_wait_sec", "l0_stop_wait_sec",
+            "l1_compaction_mb_per_sec"]
+    out = {k: None for k in keys}
+    if not c:
+        return out
+
+    def g(k):
+        return c.get(k, 0)
+
+    user = g("user_bytes")
+    written = sum(v for k, v in c.items()
+                  if k.startswith("L") and k.endswith("_bytes_written"))
+    out["user_mb"] = user / 1048576.0
+    out["write_amplification"] = written / user if user else None
+    for k in ("flush_level0", "flush_level1", "flush_level2",
+              "flush_forced_l0", "flush_token_waits",
+              "compaction_token_waits", "slowdown_count"):
+        out[k] = g(k)
+    out["flush_token_wait_sec"] = g("flush_token_wait_micros") / 1e6
+    out["compaction_token_wait_sec"] = g("compaction_token_wait_micros") / 1e6
+    tok = out["flush_token_wait_sec"] + out["compaction_token_wait_sec"]
+    out["token_wait_pct_of_span"] = 100.0 * tok / span if span > 0 else None
+    out["slowdown_sec"] = g("slowdown_micros") / 1e6
+    out["slowdown_pct_of_span"] = (100.0 * out["slowdown_sec"] / span
+                                   if span > 0 else None)
+    out["memtable_full_wait_sec"] = g("memtable_full_wait_micros") / 1e6
+    out["l0_stop_wait_sec"] = g("l0_stop_wait_micros") / 1e6
+    # Compaction throughput per input level, using wall-clock time from the
+    # LOG (not stats_.micros, which excludes preempting flushes in the
+    # original code) and bytes read from stats_[level + 1].
+    for lv, v in per_level.items():
+        read = g(f"L{int(lv) + 1}_bytes_read")
+        v["bytes_read"] = read
+        v["mb_per_sec"] = (read / 1048576.0 / v["compaction_sec"]
+                           if v["compaction_sec"] > 0 else None)
+    l1 = per_level.get(1)
+    out["l1_compaction_mb_per_sec"] = l1["mb_per_sec"] if l1 else None
+    return out
+
+
+def parse_bench_out(path):
+    """Throughput and latency of the last benchmark in a db_bench output."""
+    out = {"bench": None, "micros_per_op": None, "ops_per_sec": None,
+           "mb_per_sec": None, "p50_us": None, "p99_us": None,
+           "p999_us": None, "p9999_us": None, "max_us": None}
+    buckets = []            # (left, right, count) of the histogram table
+    lo = hi = None
+    with open(path, "r", errors="replace") as f:
+        for line in f:
+            m = BUCKET_RE.match(line)
+            if m:
+                buckets.append((float(m.group(1)), float(m.group(2)),
+                                float(m.group(3))))
+                continue
+            m = MINMAX_RE.match(line)
+            if m:
+                lo, hi = float(m.group(1)), float(m.group(2))
+                continue
+            m = BENCH_RE.match(line)
+            if m:
+                out["bench"] = m.group(1)
+                out["micros_per_op"] = float(m.group(2))
+                out["ops_per_sec"] = 1e6 / float(m.group(2))
+                out["mb_per_sec"] = float(m.group(3)) if m.group(3) else None
+                continue
+            m = PCT_RE.match(line)
+            if m:
+                vals = dict(re.findall(r"(P[\d.]+|Max): ([\d.]+)", m.group(1)))
+                for k, name in (("P50", "p50_us"), ("P99", "p99_us"),
+                                ("P99.9", "p999_us"), ("P99.99", "p9999_us"),
+                                ("Max", "max_us")):
+                    if k in vals:
+                        out[name] = float(vals[k])
+    # The original db_bench has no "Percentiles:" line; interpolate from its
+    # bucket table the same way Histogram::Percentile() does.
+    if out["p99_us"] is None and buckets:
+        total = sum(c for _, _, c in buckets)
+        for p, name in ((50, "p50_us"), (99, "p99_us"), (99.9, "p999_us"),
+                        (99.99, "p9999_us")):
+            out[name] = histogram_percentile(buckets, total, p, lo, hi)
+        out["max_us"] = hi
+    return out
+
+
+def histogram_percentile(buckets, total, p, lo, hi):
+    threshold = total * p / 100.0
+    acc = 0.0
+    for left, right, count in buckets:
+        if count <= 0:
+            continue
+        if acc + count >= threshold:
+            r = left + (right - left) * (threshold - acc) / count
+            if lo is not None:
+                r = max(r, lo)
+            if hi is not None:
+                r = min(r, hi)
+            return r
+        acc += count
+    return hi
 
 
 CSV_FIELDS = [
@@ -245,6 +437,19 @@ CSV_FIELDS = [
     "major_compaction_sec", "preempting_pct_of_compaction_time",
     "trivial_moves", "writer_waits_memtable_full", "writer_waits_l0_stop",
     "n_dedicated_flush_threads", "l1_preempting_pct_of_compaction",
+    # Level-0 backlog (from files[...] summaries).
+    "l0_avg_files", "l0_max_files", "l0_pct_time_ge_slowdown",
+    "l0_pct_time_ge_stop",
+    # FlushDecouplingStats counters.
+    "user_mb", "write_amplification", "flush_level0", "flush_level1",
+    "flush_level2", "flush_forced_l0", "flush_token_waits",
+    "flush_token_wait_sec", "compaction_token_waits",
+    "compaction_token_wait_sec", "token_wait_pct_of_span", "slowdown_count",
+    "slowdown_sec", "slowdown_pct_of_span", "memtable_full_wait_sec",
+    "l0_stop_wait_sec", "l1_compaction_mb_per_sec",
+    # db_bench output (--bench-out).
+    "micros_per_op", "ops_per_sec", "mb_per_sec", "p50_us", "p99_us",
+    "p999_us", "p9999_us", "max_us",
 ]
 
 
@@ -285,6 +490,38 @@ def print_report(r, out):
           f"({v['preempting_pct_of_compaction']:.1f}%)\n")
     w(f"writer waits: memtable full {r['writer_waits_memtable_full']}, "
       f"L0 stop {r['writer_waits_l0_stop']}\n")
+    if r["l0_avg_files"] is not None:
+        w(f"level-0 files                 : avg {r['l0_avg_files']:.2f}, "
+          f"max {r['l0_max_files']}, >= {SLOWDOWN_TRIGGER} for "
+          f"{r['l0_pct_time_ge_slowdown']:.1f}% of time, >= {STOP_TRIGGER} for "
+          f"{r['l0_pct_time_ge_stop']:.1f}%\n")
+    if r["counters"]:
+        wa = r["write_amplification"]
+        w(f"user data / write amp.        : {r['user_mb']:.1f} MiB, "
+          f"WA {wa:.2f}\n" if wa is not None else
+          f"user data                     : {r['user_mb']:.1f} MiB\n")
+        w(f"flush output level            : L0 {r['flush_level0']}, "
+          f"L1 {r['flush_level1']}, L2 {r['flush_level2']}; "
+          f"kept in L0 by Race 3 rule {r['flush_forced_l0']}\n")
+        w(f"manifest-writer token waits   : flush {r['flush_token_waits']} "
+          f"({r['flush_token_wait_sec']:.3f} s), compaction "
+          f"{r['compaction_token_waits']} ({r['compaction_token_wait_sec']:.3f} s)"
+          f" = {r['token_wait_pct_of_span']:.3f}% of span\n")
+        w(f"writer stalls                 : slowdown {r['slowdown_count']} x "
+          f"= {r['slowdown_sec']:.2f} s ({r['slowdown_pct_of_span']:.1f}% of span),"
+          f" memtable full {r['memtable_full_wait_sec']:.2f} s, "
+          f"L0 stop {r['l0_stop_wait_sec']:.2f} s\n")
+        for lv, v in r["per_level"].items():
+            if v.get("mb_per_sec") is not None:
+                w(f"  L{lv}->L{int(lv) + 1} compaction throughput: "
+                  f"{v['mb_per_sec']:.1f} MB/s (input, wall clock)\n")
+    if r.get("micros_per_op") is not None:
+        w(f"db_bench {r['bench']}: {r['micros_per_op']:.3f} micros/op, "
+          f"{r['ops_per_sec']:.0f} ops/s")
+        if r["p99_us"] is not None:
+            w(f", P50 {r['p50_us']:.2f} P99 {r['p99_us']:.2f} "
+              f"P99.9 {r['p999_us']:.2f} us")
+        w("\n")
     w(f"compaction thread(s)          : {', '.join(r['compaction_threads']) or '-'}\n")
     w(f"dedicated flush thread(s)     : "
       f"{', '.join(r['dedicated_flush_threads']) or '- (flush shares the compaction thread)'}\n")
@@ -307,11 +544,26 @@ def main():
                     help="label for the CSV row (repeat once per LOG)")
     ap.add_argument("--no-header", action="store_true",
                     help="omit the CSV header")
+    ap.add_argument("--bench-out", action="append", default=[],
+                    help="db_bench output of the run (repeat once per LOG)")
+    ap.add_argument("--l0-series", metavar="CSV",
+                    help="write 'seconds,l0_files' samples of the (single) LOG")
     args = ap.parse_args()
 
     results = [analyze(p) for p in args.logs]
+    for i, r in enumerate(results):
+        if i < len(args.bench_out):
+            r.update(parse_bench_out(args.bench_out[i]))
+    if args.l0_series:
+        r = results[0]
+        t0 = r["l0_samples"][0][0] if r["l0_samples"] else 0.0
+        with open(args.l0_series, "w") as f:
+            f.write("seconds,l0_files\n")
+            for ts, n in r["l0_samples"]:
+                f.write(f"{ts - t0:.6f},{n}\n")
     if args.json:
         for r in results:
+            r = {k: v for k, v in r.items() if k != "l0_samples"}
             print(json.dumps(r, indent=2, sort_keys=True))
     elif args.csv:
         fields = ["label", "file"] + CSV_FIELDS

@@ -20,11 +20,13 @@ class Histogram {
 
   std::string ToString() const;
 
+  // p in [0, 100].  Public for db_bench's percentile summary line.
+  double Percentile(double p) const;
+
  private:
   enum { kNumBuckets = 154 };
 
   double Median() const;
-  double Percentile(double p) const;
   double Average() const;
   double StandardDeviation() const;
 
