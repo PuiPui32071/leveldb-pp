@@ -792,9 +792,10 @@ void DBImpl::MaybeScheduleCompaction() {
     // DB is being deleted; no more background compactions
   } else if (!bg_error_.ok()) {
     // Already got an error; no more changes
-  } else if (imm_ == nullptr && manual_compaction_ == nullptr &&
-             !versions_->NeedsCompaction()) {
-    // No work to be done
+  } else if ((imm_ == nullptr || flush_decoupled()) &&
+             manual_compaction_ == nullptr && !versions_->NeedsCompaction()) {
+    // No work to be done.  (With a dedicated flush thread, a pending imm_
+    // is not work for the background compaction thread.)
   } else {
     background_compaction_scheduled_ = true;
     env_->Schedule(&DBImpl::BGWork, this);
@@ -827,7 +828,8 @@ void DBImpl::BackgroundCall() {
 void DBImpl::BackgroundCompaction() {
   mutex_.AssertHeld();
 
-  if (imm_ != nullptr) {
+  // With a dedicated flush thread, imm_ belongs to that thread.
+  if (imm_ != nullptr && !flush_decoupled()) {
     CompactMemTable();
     return;
   }
@@ -1027,6 +1029,8 @@ Status DBImpl::InstallCompactionResults(CompactionState* compact) {
 Status DBImpl::DoCompactionWork(CompactionState* compact) {
   const uint64_t start_micros = env_->NowMicros();
   int64_t imm_micros = 0;  // Micros spent doing imm_ compactions
+  // With a dedicated flush thread, never pause the merge to flush imm_.
+  const bool allow_imm_preemption = !flush_decoupled();
 
   Log(options_.info_log, "Compacting %d@%d + %d@%d files",
       compact->compaction->num_input_files(0), compact->compaction->level(),
@@ -1054,8 +1058,9 @@ Status DBImpl::DoCompactionWork(CompactionState* compact) {
   bool has_current_user_key = false;
   SequenceNumber last_sequence_for_key = kMaxSequenceNumber;
   while (input->Valid() && !shutting_down_.load(std::memory_order_acquire)) {
-    // Prioritize immutable compaction work
-    if (has_imm_.load(std::memory_order_relaxed)) {
+    // Prioritize immutable compaction work (the "preemption" point that
+    // flush decoupling removes).
+    if (allow_imm_preemption && has_imm_.load(std::memory_order_relaxed)) {
       const uint64_t imm_start = env_->NowMicros();
       mutex_.Lock();
       if (imm_ != nullptr) {
