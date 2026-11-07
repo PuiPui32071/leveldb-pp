@@ -9,6 +9,7 @@
 #include <deque>
 #include <set>
 #include <string>
+#include <thread>
 
 #include "db/dbformat.h"
 #include "db/log_writer.h"
@@ -157,6 +158,12 @@ class DBImpl : public DB {
 
   void RecordBackgroundError(const Status& s);
 
+  // Body of the dedicated flush thread (only started when
+  // options_.decouple_flush is true).  Sleeps on flush_cv_ until an
+  // immutable memtable appears, flushes it to a level-0 table, wakes up
+  // waiting writers and asks the scheduler whether a compaction is needed.
+  void FlushThreadMain();
+
   void MaybeScheduleCompaction() EXCLUSIVE_LOCKS_REQUIRED(mutex_);
   static void BGWork(void* db);
   void BackgroundCall();
@@ -224,6 +231,12 @@ class DBImpl : public DB {
   // True from the moment a major compaction (automatic, manual or trivial
   // move) picks its inputs until its result is installed (Race 3).
   bool compaction_in_progress_ GUARDED_BY(mutex_);
+
+  // Dedicated flush thread (flush decoupling).  Not joinable when
+  // options_.decouple_flush is false.  The thread sleeps on flush_cv_,
+  // which is signalled when imm_ is created and on shutdown.
+  std::thread flush_thread_;
+  port::CondVar flush_cv_ GUARDED_BY(mutex_);
 
   ManualCompaction* manual_compaction_ GUARDED_BY(mutex_);
 

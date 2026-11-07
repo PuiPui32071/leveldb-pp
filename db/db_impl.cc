@@ -148,6 +148,7 @@ DBImpl::DBImpl(const Options& raw_options, const std::string& dbname)
       manifest_writer_busy_(false),
       manifest_writer_cv_(&mutex_),
       compaction_in_progress_(false),
+      flush_cv_(&mutex_),
       manual_compaction_(nullptr),
       versions_(new VersionSet(dbname_, &options_, table_cache_,
                                &internal_comparator_)) {}
@@ -156,6 +157,17 @@ DBImpl::~DBImpl() {
   // Wait for background work to finish.
   mutex_.Lock();
   shutting_down_.store(true, std::memory_order_release);
+  flush_cv_.SignalAll();
+  mutex_.Unlock();
+
+  // Stop the dedicated flush thread (if any) before tearing anything down.
+  // An unfinished imm_ is dropped exactly as in the shared-thread case; its
+  // contents are still in the log and will be recovered on the next open.
+  if (flush_thread_.joinable()) {
+    flush_thread_.join();
+  }
+
+  mutex_.Lock();
   while (background_compaction_scheduled_) {
     background_work_finished_signal_.Wait();
   }
@@ -709,6 +721,32 @@ void DBImpl::RecordBackgroundError(const Status& s) {
   if (bg_error_.ok()) {
     bg_error_ = s;
     background_work_finished_signal_.SignalAll();
+  }
+}
+
+void DBImpl::FlushThreadMain() {
+  MutexLock l(&mutex_);
+  while (true) {
+    // Sleep until there is an immutable memtable to flush.  After a
+    // background error no more changes are allowed, so keep sleeping
+    // (writers were already woken up by RecordBackgroundError()).
+    while (!shutting_down_.load(std::memory_order_acquire) &&
+           (imm_ == nullptr || !bg_error_.ok())) {
+      flush_cv_.Wait();
+    }
+    if (shutting_down_.load(std::memory_order_acquire)) {
+      break;
+    }
+
+    // (1) imm_ -> level-0 table, (2) install the version edit.
+    CompactMemTable();
+
+    // (3) Wake up writers blocked in MakeRoomForWrite() and callers of
+    // TEST_CompactMemTable() waiting for imm_ to drain.
+    background_work_finished_signal_.SignalAll();
+
+    // (4) The new level-0 table may make a major compaction necessary.
+    MaybeScheduleCompaction();
   }
 }
 
@@ -1489,7 +1527,13 @@ Status DBImpl::MakeRoomForWrite(bool force) {
       mem_ = new MemTable(internal_comparator_);
       mem_->Ref();
       force = false;  // Do not force another compaction if have room
-      MaybeScheduleCompaction();
+      if (flush_decoupled()) {
+        // Hand imm_ to the dedicated flush thread instead of the shared
+        // background compaction thread.
+        flush_cv_.Signal();
+      } else {
+        MaybeScheduleCompaction();
+      }
     }
   }
   return s;
@@ -1622,6 +1666,11 @@ Status DB::Open(const Options& options, const std::string& dbname, DB** dbptr) {
   }
   if (s.ok()) {
     impl->RemoveObsoleteFiles();
+    if (impl->flush_decoupled()) {
+      // Started while holding mutex_; the thread blocks on it until Open()
+      // returns.  Recovery flushes above ran on this thread.
+      impl->flush_thread_ = std::thread(&DBImpl::FlushThreadMain, impl);
+    }
     impl->MaybeScheduleCompaction();
   }
   impl->mutex_.Unlock();
