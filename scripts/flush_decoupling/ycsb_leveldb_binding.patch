@@ -1,0 +1,32 @@
+diff --git a/leveldb/leveldb_db.cc b/leveldb/leveldb_db.cc
+index fe13f6e..3709dc7 100644
+--- a/leveldb/leveldb_db.cc
++++ b/leveldb/leveldb_db.cc
+@@ -47,6 +47,10 @@ namespace {
+ 
+   const std::string PROP_BLOCK_RESTART_INTERVAL = "leveldb.block_restart_interval";
+   const std::string PROP_BLOCK_RESTART_INTERVAL_DEFAULT = "0";
++
++  // Flush decoupling (Options::decouple_flush); only in the modified LevelDB.
++  const std::string PROP_DECOUPLE_FLUSH = "leveldb.decouple_flush";
++  const std::string PROP_DECOUPLE_FLUSH_DEFAULT = "false";
+ } // anonymous
+ 
+ namespace ycsbc {
+@@ -168,6 +172,16 @@ void LeveldbDB::GetOptions(const utils::Properties &props, leveldb::Options *opt
+   if (block_restart_interval > 0) {
+     opt->block_restart_interval = block_restart_interval;
+   }
++  const bool decouple_flush =
++      props.GetProperty(PROP_DECOUPLE_FLUSH, PROP_DECOUPLE_FLUSH_DEFAULT) == "true";
++#ifdef YCSB_LEVELDB_DECOUPLE_FLUSH
++  opt->decouple_flush = decouple_flush;
++#else
++  if (decouple_flush) {
++    throw utils::Exception("leveldb.decouple_flush=true, but this binary was built "
++                           "without YCSB_LEVELDB_DECOUPLE_FLUSH");
++  }
++#endif
+ }
+ 
+ void LeveldbDB::SerializeRow(const std::vector<Field> &values, std::string *data) {

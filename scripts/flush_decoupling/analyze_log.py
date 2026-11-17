@@ -413,6 +413,55 @@ def parse_bench_out(path):
     return out
 
 
+YCSB_OPS = {"INSERT": "insert", "READ": "read", "UPDATE": "update",
+            "SCAN": "scan", "READMODIFYWRITE": "rmw"}
+YCSB_THROUGHPUT_RE = re.compile(r"^(?:Load|Run) throughput\(ops/sec\): ([\d.eE+]+)")
+YCSB_STATUS_RE = re.compile(r"\d+ sec: \d+ operations;(.*)$")
+YCSB_OP_RE = re.compile(r"\[([A-Z-]+): ([^\]]*)\]")
+
+
+def parse_ycsb_out(path):
+    """Throughput and per-operation latency of a YCSB-cpp run (-s output).
+
+    The last status line holds the HdrHistogram of the whole phase; its
+    latencies are in microseconds.  "<op>-FAILED" counts are summed into
+    failed_ops (expected to be 0).
+    """
+    out = {"ops_per_sec": None, "micros_per_op": None, "failed_ops": None}
+    for op in YCSB_OPS.values():
+        for k in ("count", "avg_us", "p99_us", "p999_us", "max_us"):
+            out[f"{op}_{k}"] = None
+    last_status = None
+    with open(path, "r", errors="replace") as f:
+        for line in f:
+            m = YCSB_THROUGHPUT_RE.search(line)
+            if m:
+                out["ops_per_sec"] = float(m.group(1))
+                if out["ops_per_sec"] > 0:
+                    out["micros_per_op"] = 1e6 / out["ops_per_sec"]
+                continue
+            m = YCSB_STATUS_RE.search(line)
+            if m:
+                last_status = m.group(1)
+    if last_status is not None:
+        failed = 0
+        for name, body in YCSB_OP_RE.findall(last_status):
+            vals = dict(kv.split("=", 1) for kv in body.split() if "=" in kv)
+            if name.endswith("-FAILED"):
+                failed += int(float(vals.get("Count", 0)))
+                continue
+            op = YCSB_OPS.get(name)
+            if op is None:
+                continue
+            for k, src in (("count", "Count"), ("avg_us", "Avg"),
+                           ("p99_us", "99"), ("p999_us", "99.9"),
+                           ("max_us", "Max")):
+                if src in vals:
+                    out[f"{op}_{k}"] = float(vals[src])
+        out["failed_ops"] = failed
+    return out
+
+
 def histogram_percentile(buckets, total, p, lo, hi):
     threshold = total * p / 100.0
     acc = 0.0
@@ -450,7 +499,10 @@ CSV_FIELDS = [
     # db_bench output (--bench-out).
     "micros_per_op", "ops_per_sec", "mb_per_sec", "p50_us", "p99_us",
     "p999_us", "p9999_us", "max_us",
-]
+    # YCSB-cpp output (--ycsb-out); ops_per_sec/micros_per_op are shared.
+    "failed_ops",
+] + [f"{op}_{k}" for op in YCSB_OPS.values()
+     for k in ("count", "avg_us", "p99_us", "p999_us", "max_us")]
 
 
 def csv_row(r):
@@ -515,12 +567,19 @@ def print_report(r, out):
             if v.get("mb_per_sec") is not None:
                 w(f"  L{lv}->L{int(lv) + 1} compaction throughput: "
                   f"{v['mb_per_sec']:.1f} MB/s (input, wall clock)\n")
-    if r.get("micros_per_op") is not None:
+    if r.get("micros_per_op") is not None and "bench" in r:
         w(f"db_bench {r['bench']}: {r['micros_per_op']:.3f} micros/op, "
           f"{r['ops_per_sec']:.0f} ops/s")
         if r["p99_us"] is not None:
             w(f", P50 {r['p50_us']:.2f} P99 {r['p99_us']:.2f} "
               f"P99.9 {r['p999_us']:.2f} us")
+        w("\n")
+    if "failed_ops" in r and r.get("ops_per_sec") is not None:
+        w(f"ycsb: {r['ops_per_sec']:.0f} ops/s, failed {r['failed_ops']}")
+        for op in YCSB_OPS.values():
+            if r.get(f"{op}_count"):
+                w(f"; {op} avg {r[f'{op}_avg_us']:.2f} P99 {r[f'{op}_p99_us']:.2f}"
+                  f" P99.9 {r[f'{op}_p999_us']:.2f} us")
         w("\n")
     w(f"compaction thread(s)          : {', '.join(r['compaction_threads']) or '-'}\n")
     w(f"dedicated flush thread(s)     : "
@@ -546,6 +605,8 @@ def main():
                     help="omit the CSV header")
     ap.add_argument("--bench-out", action="append", default=[],
                     help="db_bench output of the run (repeat once per LOG)")
+    ap.add_argument("--ycsb-out", action="append", default=[],
+                    help="YCSB-cpp output of the run (repeat once per LOG)")
     ap.add_argument("--l0-series", metavar="CSV",
                     help="write 'seconds,l0_files' samples of the (single) LOG")
     args = ap.parse_args()
@@ -554,6 +615,8 @@ def main():
     for i, r in enumerate(results):
         if i < len(args.bench_out):
             r.update(parse_bench_out(args.bench_out[i]))
+        if i < len(args.ycsb_out):
+            r.update(parse_ycsb_out(args.ycsb_out[i]))
     if args.l0_series:
         r = results[0]
         t0 = r["l0_samples"][0][0] if r["l0_samples"] else 0.0
