@@ -261,7 +261,7 @@ TEST_F(FlushDecouplingTest, ConcurrentWritesAndCompactions) {
   constexpr int kWriters = 4;
   constexpr int kKeysPerWriter = 2500;
   constexpr int kRounds = 4;  // Every key is overwritten kRounds - 1 times.
-  constexpr int kValueSize = 400;
+  static constexpr int kValueSize = 400;
 
   auto key_of = [](int t, int k) {
     char buf[32];
