@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -30,6 +31,7 @@
 #include "port/port.h"
 #include "table/block.h"
 #include "table/merger.h"
+#include "table/sstable_pipeline.h"
 #include "table/two_level_iterator.h"
 #include "util/coding.h"
 #include "util/logging.h"
@@ -96,6 +98,13 @@ Options SanitizeOptions(const std::string& dbname,
                         const InternalFilterPolicy* ipolicy,
                         const Options& src) {
   Options result = src;
+  // A new DB owns its own context, independent of any caller-supplied pointer.
+  result.sstable_shared_pool.reset();
+  if (src.sstable_pipeline_shared && src.sstable_pipeline_workers > 0) {
+    int count = src.sstable_pipeline_shared_workers;
+    if (count == 0) count = src.sstable_pipeline_workers;
+    result.sstable_shared_pool = std::make_shared<PipelinePool>(count, src.sstable_pipeline_diagnostics);
+  }
   result.comparator = icmp;
   result.filter_policy = (src.filter_policy != nullptr) ? ipolicy : nullptr;
   ClipToRange(&result.max_open_files, 64 + kNumNonTableCacheFiles, 50000);
@@ -162,6 +171,11 @@ DBImpl::~DBImpl() {
     env_->UnlockFile(db_lock_);
   }
 
+  if (options_.sstable_shared_pool) {
+    options_.sstable_shared_pool->Stop();
+    if (options_.sstable_pipeline_diagnostics)
+      Log(options_.info_log, "PTHREAD_POOL %s", options_.sstable_shared_pool->StatsJson().c_str());
+  }
   delete versions_;
   if (mem_ != nullptr) mem_->Unref();
   if (imm_ != nullptr) imm_->Unref();
@@ -1007,8 +1021,8 @@ Status DBImpl::DoCompactionWork(CompactionState* compact) {
       compact->builder->Add(key, input->value());
 
       // Close output file if it is big enough
-      if (compact->builder->FileSize() >=
-          compact->compaction->MaxOutputFileSize()) {
+      if (compact->builder->ReachedTargetFileSize(
+              compact->compaction->MaxOutputFileSize())) {
         status = FinishCompactionOutputFile(compact, input);
         if (!status.ok()) {
           break;

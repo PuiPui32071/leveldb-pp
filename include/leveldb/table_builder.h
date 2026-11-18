@@ -79,8 +79,17 @@ class LEVELDB_EXPORT TableBuilder {
   // Finish() call, returns the size of the final generated file.
   uint64_t FileSize() const;
 
+  // Exact rollover decision with asynchronous blocks. Pending uncompressed
+  // sizes are upper bounds: only wait when the target might be reached.
+  bool ReachedTargetFileSize(uint64_t target);
+
  private:
   bool ok() const { return status().ok(); }
+  void FlushImpl(bool explicit_flush);
+  void FlushDataBlock();
+  void DrainPipeline();
+  void SubmitPipelineBatch();
+  void EmitPipelineBatch();
   void WriteBlock(BlockBuilder* block, BlockHandle* handle);
   void WriteRawBlock(const Slice& data, CompressionType, BlockHandle* handle);
 

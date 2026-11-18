@@ -6,11 +6,13 @@
 #define STORAGE_LEVELDB_INCLUDE_OPTIONS_H_
 
 #include <cstddef>
+#include <memory>
 
 #include "leveldb/export.h"
 
 namespace leveldb {
 
+class PipelinePool;
 class Cache;
 class Comparator;
 class Env;
@@ -99,6 +101,17 @@ struct LEVELDB_EXPORT Options {
   // actual size of the unit read from disk may be smaller if
   // compression is enabled.  This parameter can be changed dynamically.
   size_t block_size = 4 * 1024;
+
+  // Experimental SSTable output pipeline. Default preserves original behavior.
+  bool sstable_buffered_writes = false;
+  int sstable_pipeline_workers = 0;  // 0 disables; supported range 0..16.
+  size_t sstable_pipeline_batch_blocks = 32;  // Supported range 1..128.
+  bool sstable_pipeline_writer = false;
+  bool sstable_pipeline_shared = false;
+  int sstable_pipeline_shared_workers = 0;  // 0: B * max(1, R), at most 64.
+  bool sstable_pipeline_diagnostics = false;
+  // Internal DB-owned context. Standalone TableBuilder tests may supply one.
+  std::shared_ptr<PipelinePool> sstable_shared_pool;
 
   // Number of keys between restart points for delta encoding of keys.
   // This parameter can be changed dynamically.  Most clients should
