@@ -5,7 +5,17 @@
 // Pthreads user-key range compaction. The per-key retention loop follows
 // DBImpl::DoCompactionWork.
 // Included inside namespace leveldb after CompactionState is defined.
+// Parks range workers while the coordinator flushes imm_ (pause_on_flush only).
+struct RangeFlushGate {
+  std::mutex mu;
+  std::condition_variable cv;
+  std::atomic<bool> pause{false};
+  int parked = 0;    // workers waiting at the loop-top checkpoint
+  int finished = 0;  // workers that returned
+};
+
 struct DBImpl::RangeCompactionTask {
+  RangeFlushGate* gate = nullptr;
   DBImpl* db;
   CompactionState* compact;
   Iterator* input;
@@ -33,6 +43,11 @@ void* DBImpl::RangeCompactionWorker(void* argument) {
   task->cpu_ns = RangeThreadCpuNs() - cpu_start;
   if (!task->status.ok()) task->cancel->store(true, std::memory_order_release);
   task->done.store(true, std::memory_order_release);
+  if (task->gate != nullptr) {
+    std::lock_guard<std::mutex> lock(task->gate->mu);
+    ++task->gate->finished;
+    task->gate->cv.notify_all();
+  }
   return nullptr;
 }
 
@@ -53,6 +68,15 @@ Status DBImpl::RunCompactionRange(RangeCompactionTask* task) {
   SequenceNumber last_sequence_for_key = kMaxSequenceNumber;
   while (input->Valid() && !shutting_down_.load(std::memory_order_acquire) &&
          !task->cancel->load(std::memory_order_acquire)) {
+    RangeFlushGate* gate = task->gate;
+    if (gate != nullptr && gate->pause.load(std::memory_order_acquire)) {
+      std::unique_lock<std::mutex> lock(gate->mu);
+      ++gate->parked;
+      gate->cv.notify_all();
+      gate->cv.wait(lock, [gate] { return !gate->pause.load(std::memory_order_acquire); });
+      --gate->parked;
+      continue;  // Re-check shutdown/cancel before consuming the next key.
+    }
     Slice key = input->key();
     if (key.size() < 8) { status = Status::Corruption("short internal key in range compaction"); break; }
     // Exclusive upper bound uses USER comparator: no version can cross workers.
@@ -119,6 +143,8 @@ Status DBImpl::DoKeyRangeCompaction(CompactionState* compact) {
   if (snapshots_.empty()) compact->smallest_snapshot = versions_->LastSequence();
   else compact->smallest_snapshot = snapshots_.oldest()->sequence_number();
   Compaction* original = compact->compaction;
+  std::unique_ptr<RangeFlushGate> gate;
+  if (options_.key_range_pause_on_flush) gate.reset(new RangeFlushGate);
   // Metadata and Version lifetime remain pinned until install/cleanup. Read SST
   // index blocks without holding the DB mutex; no data-block pre-scan is needed.
   mutex_.Unlock();
@@ -183,6 +209,7 @@ Status DBImpl::DoKeyRangeCompaction(CompactionState* compact) {
     task->db = this; task->cancel = &cancel;
     task->compact = new CompactionState(original->CloneForRange());
     task->compact->smallest_snapshot = compact->smallest_snapshot;
+    task->gate = gate.get();
     task->input = versions_->MakeInputIterator(task->compact->compaction);
     if (i > 0) { task->has_lower = true; task->lower = bounds[i - 1]; }
     if (i < bounds.size()) { task->has_upper = true; task->upper = bounds[i]; }
@@ -190,7 +217,7 @@ Status DBImpl::DoKeyRangeCompaction(CompactionState* compact) {
   }
   mutex_.Unlock();
   const uint64_t work_start = env_->NowMicros();
-  uint64_t imm_micros = 0;
+  uint64_t imm_micros = 0, pause_wait_micros = 0;
   std::vector<pthread_t> threads(tasks.size());
   size_t launched = 0;
   for (; launched < tasks.size(); ++launched) {
@@ -211,6 +238,12 @@ Status DBImpl::DoKeyRangeCompaction(CompactionState* compact) {
     if (finished) break;
     if (has_imm_.load(std::memory_order_relaxed)) {
       uint64_t imm_start = env_->NowMicros();
+      if (gate) {
+        std::unique_lock<std::mutex> lock(gate->mu);
+        gate->pause.store(true, std::memory_order_release);
+        gate->cv.wait(lock, [&] { return gate->parked + gate->finished == static_cast<int>(launched); });
+        pause_wait_micros += env_->NowMicros() - imm_start;
+      }
       mutex_.Lock();
       if (imm_ != nullptr && bg_error_.ok()) {
         CompactMemTable();
@@ -218,6 +251,11 @@ Status DBImpl::DoKeyRangeCompaction(CompactionState* compact) {
       }
       if (!bg_error_.ok()) cancel.store(true, std::memory_order_release);
       mutex_.Unlock();
+      if (gate) {
+        std::lock_guard<std::mutex> lock(gate->mu);
+        gate->pause.store(false, std::memory_order_release);
+        gate->cv.notify_all();
+      }
       imm_micros += env_->NowMicros() - imm_start;
     } else {
       env_->SleepForMicroseconds(1000);
@@ -257,6 +295,8 @@ Status DBImpl::DoKeyRangeCompaction(CompactionState* compact) {
   CompactionStats stats;
   // Workers keep running during coordinator flush: these intervals overlap.
   stats.micros = env_->NowMicros() - start;
+  // Without overlap, exclude flush time exactly as stock DoCompactionWork does.
+  if (gate) stats.micros -= imm_micros - pause_wait_micros;
   for (int which = 0; which < 2; ++which)
     for (int i = 0; i < original->num_input_files(which); ++i)
       stats.bytes_read += original->input(which, i)->file_size;
@@ -273,7 +313,9 @@ Status DBImpl::DoKeyRangeCompaction(CompactionState* compact) {
       << ",\"join_us\":" << work_end-join_start
       << ",\"work_us\":" << work_end-work_start
       << ",\"install_us\":" << install_end-install_start
-      << ",\"imm_us\":" << imm_micros << ",\"ok\":" << (status.ok()?"true":"false")
+      << ",\"imm_us\":" << imm_micros;
+  if (gate) log << ",\"pause_on_flush\":true,\"pause_wait_us\":" << pause_wait_micros;
+  log << ",\"ok\":" << (status.ok()?"true":"false")
       << ",\"workers\":[";
   for (size_t i = 0; i < tasks.size(); ++i) {
     auto& t = tasks[i];

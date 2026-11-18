@@ -117,6 +117,13 @@ struct LEVELDB_EXPORT Options {
   // 0: original implementation; 1..8: up to this many range workers.
   int key_range_workers = 0;
 
+  // Ablation: pause range workers while the coordinator flushes imm_, as in
+  // stock compaction (no flush/compaction overlap). Default keeps overlap.
+#ifndef LEVELDB_KEY_RANGE_PAUSE_DEFAULT
+#define LEVELDB_KEY_RANGE_PAUSE_DEFAULT false
+#endif
+  bool key_range_pause_on_flush = LEVELDB_KEY_RANGE_PAUSE_DEFAULT;
+
   // Number of keys between restart points for delta encoding of keys.
   // This parameter can be changed dynamically.  Most clients should
   // leave this parameter alone.
