@@ -120,6 +120,30 @@ static bool FLAGS_use_existing_db = false;
 // If true, reuse existing log/MANIFEST files when re-opening a database.
 static bool FLAGS_reuse_logs = false;
 
+// Pthreads key-range compaction: number of range workers (0 = upstream
+// single-threaded compaction, 1..8; Options::key_range_workers).
+static int FLAGS_key_range_workers = 0;
+
+// If true, range workers pause while the coordinator flushes the memtable
+// (no flush/compaction overlap; Options::key_range_pause_on_flush).
+static bool FLAGS_key_range_pause_on_flush = false;
+
+// Pthreads block-level SSTable pipeline: compression workers per table
+// builder (0 = disabled, 1..16; Options::sstable_pipeline_workers).
+static int FLAGS_sstable_pipeline_workers = 0;
+
+// Data blocks per pipeline task (1..128;
+// Options::sstable_pipeline_batch_blocks).
+static int FLAGS_sstable_pipeline_batch_blocks = 32;
+
+// If true, a dedicated ordered writer thread appends compressed blocks
+// (Options::sstable_pipeline_writer).
+static bool FLAGS_sstable_pipeline_writer = false;
+
+// If true, all table builders share one DB-owned worker pool
+// (Options::sstable_pipeline_shared).
+static bool FLAGS_sstable_pipeline_shared = false;
+
 // If true, use compression.
 static bool FLAGS_compression = true;
 
@@ -448,6 +472,15 @@ class Benchmark {
         FLAGS_value_size,
         static_cast<int>(FLAGS_value_size * FLAGS_compression_ratio + 0.5));
     std::fprintf(stdout, "Entries:    %d\n", num_);
+    std::fprintf(stdout,
+                 "Compaction: key-range workers %d%s, block workers %d "
+                 "(batch %d%s%s)\n",
+                 FLAGS_key_range_workers,
+                 FLAGS_key_range_pause_on_flush ? " (pause on flush)" : "",
+                 FLAGS_sstable_pipeline_workers,
+                 FLAGS_sstable_pipeline_batch_blocks,
+                 FLAGS_sstable_pipeline_writer ? ", writer" : "",
+                 FLAGS_sstable_pipeline_shared ? ", shared pool" : "");
     std::fprintf(stdout, "RawSize:    %.1f MB (estimated)\n",
                  ((static_cast<int64_t>(kKeySize + FLAGS_value_size) * num_) /
                   1048576.0));
@@ -814,6 +847,12 @@ class Benchmark {
     options.max_open_files = FLAGS_open_files;
     options.filter_policy = filter_policy_;
     options.reuse_logs = FLAGS_reuse_logs;
+    options.key_range_workers = FLAGS_key_range_workers;
+    options.key_range_pause_on_flush = FLAGS_key_range_pause_on_flush;
+    options.sstable_pipeline_workers = FLAGS_sstable_pipeline_workers;
+    options.sstable_pipeline_batch_blocks = FLAGS_sstable_pipeline_batch_blocks;
+    options.sstable_pipeline_writer = FLAGS_sstable_pipeline_writer;
+    options.sstable_pipeline_shared = FLAGS_sstable_pipeline_shared;
     options.compression =
         FLAGS_compression ? kSnappyCompression : kNoCompression;
     Status s = DB::Open(options, FLAGS_db, &db_);
@@ -1090,6 +1129,29 @@ int main(int argc, char** argv) {
     } else if (sscanf(argv[i], "--reuse_logs=%d%c", &n, &junk) == 1 &&
                (n == 0 || n == 1)) {
       FLAGS_reuse_logs = n;
+    } else if (sscanf(argv[i], "--key_range_workers=%d%c", &n, &junk) == 1 &&
+               n >= 0 && n <= 8) {
+      FLAGS_key_range_workers = n;
+    } else if (sscanf(argv[i], "--key_range_pause_on_flush=%d%c", &n,
+                      &junk) == 1 &&
+               (n == 0 || n == 1)) {
+      FLAGS_key_range_pause_on_flush = n;
+    } else if (sscanf(argv[i], "--sstable_pipeline_workers=%d%c", &n,
+                      &junk) == 1 &&
+               n >= 0 && n <= 16) {
+      FLAGS_sstable_pipeline_workers = n;
+    } else if (sscanf(argv[i], "--sstable_pipeline_batch_blocks=%d%c", &n,
+                      &junk) == 1 &&
+               n >= 1 && n <= 128) {
+      FLAGS_sstable_pipeline_batch_blocks = n;
+    } else if (sscanf(argv[i], "--sstable_pipeline_writer=%d%c", &n, &junk) ==
+                   1 &&
+               (n == 0 || n == 1)) {
+      FLAGS_sstable_pipeline_writer = n;
+    } else if (sscanf(argv[i], "--sstable_pipeline_shared=%d%c", &n, &junk) ==
+                   1 &&
+               (n == 0 || n == 1)) {
+      FLAGS_sstable_pipeline_shared = n;
     } else if (sscanf(argv[i], "--compression=%d%c", &n, &junk) == 1 &&
                (n == 0 || n == 1)) {
       FLAGS_compression = n;
