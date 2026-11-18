@@ -1496,6 +1496,16 @@ Compaction::~Compaction() {
   }
 }
 
+Compaction* Compaction::CloneForRange() const {
+  Compaction* result = new Compaction(input_version_->vset_->options_, level_);
+  result->input_version_ = input_version_;
+  result->input_version_->Ref();
+  result->inputs_[0] = inputs_[0];
+  result->inputs_[1] = inputs_[1];
+  result->grandparents_ = grandparents_;
+  return result;
+}
+
 bool Compaction::IsTrivialMove() const {
   const VersionSet* vset = input_version_->vset_;
   // Avoid a move if there is lots of overlapping grandparent data.

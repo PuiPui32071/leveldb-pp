@@ -269,3 +269,34 @@ uint64_t Table::ApproximateOffsetOf(const Slice& key) const {
 }
 
 }  // namespace leveldb
+
+namespace leveldb {
+// Experimental index-only boundary sampling. No data blocks are decompressed.
+Status Table::CollectRangeAnchors(
+    std::vector<std::pair<std::string, uint64_t>>* anchors) const {
+  Iterator* index = rep_->index_block->NewIterator(rep_->options.comparator);
+  const uint64_t stride = (rep_->metaindex_handle.offset() / 64 + 1);
+  uint64_t previous = 0, end = 0;
+  std::string last;
+  Status status;
+  for (index->SeekToFirst(); index->Valid(); index->Next()) {
+    BlockHandle handle;
+    Slice value = index->value();
+    status = handle.DecodeFrom(&value);
+    if (!status.ok()) break;
+    end = handle.offset() + handle.size() + kBlockTrailerSize;
+    if (end < previous) { status = Status::Corruption("nonmonotonic block offsets"); break; }
+    last = index->key().ToString();
+    if (end - previous >= stride) {
+      anchors->push_back(std::make_pair(last, end - previous));
+      previous = end;
+    }
+  }
+  if (status.ok()) status = index->status();
+  if (status.ok() && end > previous)
+    anchors->push_back(std::make_pair(last, end - previous));
+  delete index;
+  return status;
+}
+
+}

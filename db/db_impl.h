@@ -74,6 +74,11 @@ class DBImpl : public DB {
  private:
   friend class DB;
   struct CompactionState;
+  struct RangeCompactionTask;
+  static void* RangeCompactionWorker(void* argument);
+  Status RunCompactionRange(RangeCompactionTask* task);
+  Status DoKeyRangeCompaction(CompactionState* compact)
+      EXCLUSIVE_LOCKS_REQUIRED(mutex_);
   struct Writer;
 
   // Information for a manual compaction

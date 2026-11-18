@@ -113,6 +113,10 @@ struct LEVELDB_EXPORT Options {
   // Internal DB-owned context. Standalone TableBuilder tests may supply one.
   std::shared_ptr<PipelinePool> sstable_shared_pool;
 
+  // Experimental user-key range compaction, independent of TableBuilder pipeline.
+  // 0: original implementation; 1..8: up to this many range workers.
+  int key_range_workers = 0;
+
   // Number of keys between restart points for delta encoding of keys.
   // This parameter can be changed dynamically.  Most clients should
   // leave this parameter alone.

@@ -6,6 +6,9 @@
 #define STORAGE_LEVELDB_INCLUDE_TABLE_H_
 
 #include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "leveldb/export.h"
 #include "leveldb/iterator.h"
@@ -57,6 +60,10 @@ class LEVELDB_EXPORT Table {
   // E.g., the approximate offset of the last key in the table will
   // be close to the file length.
   uint64_t ApproximateOffsetOf(const Slice& key) const;
+
+  // Sample immutable index separators and the compressed data bytes they cover.
+  Status CollectRangeAnchors(
+      std::vector<std::pair<std::string, uint64_t>>* anchors) const;
 
  private:
   friend class TableCache;

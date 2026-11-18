@@ -341,6 +341,10 @@ class Compaction {
   // moving a single input file to the next level (no merging or splitting)
   bool IsTrivialMove() const;
 
+  // Must create/destroy under DB mutex: Version reference count is not atomic.
+  // Copies immutable inputs; initializes private overlap/base-level cursors.
+  Compaction* CloneForRange() const;
+
   // Add all inputs to this compaction as delete operations to *edit.
   void AddInputDeletions(VersionEdit* edit);
 

@@ -10,8 +10,12 @@
 #include <cstdio>
 #include <memory>
 #include <set>
+#include <sstream>
 #include <string>
 #include <vector>
+
+#include <pthread.h>
+#include <time.h>
 
 #include "db/builder.h"
 #include "db/db_iter.h"
@@ -102,7 +106,7 @@ Options SanitizeOptions(const std::string& dbname,
   result.sstable_shared_pool.reset();
   if (src.sstable_pipeline_shared && src.sstable_pipeline_workers > 0) {
     int count = src.sstable_pipeline_shared_workers;
-    if (count == 0) count = src.sstable_pipeline_workers;
+    if (count == 0) count = src.sstable_pipeline_workers * std::max(1, src.key_range_workers);
     result.sstable_shared_pool = std::make_shared<PipelinePool>(count, src.sstable_pipeline_diagnostics);
   }
   result.comparator = icmp;
@@ -909,7 +913,12 @@ Status DBImpl::InstallCompactionResults(CompactionState* compact) {
   return versions_->LogAndApply(compact->compaction->edit(), &mutex_);
 }
 
+#include "db/key_range_compaction.inc"
+
 Status DBImpl::DoCompactionWork(CompactionState* compact) {
+  if (options_.key_range_workers > 0 && options_.key_range_workers <= 8) {
+    return DoKeyRangeCompaction(compact);
+  }
   const uint64_t start_micros = env_->NowMicros();
   int64_t imm_micros = 0;  // Micros spent doing imm_ compactions
 
