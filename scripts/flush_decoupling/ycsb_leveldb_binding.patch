@@ -1,8 +1,8 @@
 diff --git a/leveldb/leveldb_db.cc b/leveldb/leveldb_db.cc
-index fe13f6e..3709dc7 100644
+index fe13f6e..e584f5e 100644
 --- a/leveldb/leveldb_db.cc
 +++ b/leveldb/leveldb_db.cc
-@@ -47,6 +47,10 @@ namespace {
+@@ -47,6 +47,30 @@ namespace {
  
    const std::string PROP_BLOCK_RESTART_INTERVAL = "leveldb.block_restart_interval";
    const std::string PROP_BLOCK_RESTART_INTERVAL_DEFAULT = "0";
@@ -10,10 +10,30 @@ index fe13f6e..3709dc7 100644
 +  // Flush decoupling (Options::decouple_flush); only in the modified LevelDB.
 +  const std::string PROP_DECOUPLE_FLUSH = "leveldb.decouple_flush";
 +  const std::string PROP_DECOUPLE_FLUSH_DEFAULT = "false";
++
++  // Pthreads compaction options; only in the modified LevelDB
++  // (feat/pthread-compaction).
++  const std::string PROP_RANGE_WORKERS = "leveldb.range_workers";
++  const std::string PROP_RANGE_WORKERS_DEFAULT = "0";
++
++  const std::string PROP_RANGE_PAUSE_ON_FLUSH = "leveldb.range_pause_on_flush";
++  const std::string PROP_RANGE_PAUSE_ON_FLUSH_DEFAULT = "false";
++
++  const std::string PROP_BLOCK_WORKERS = "leveldb.block_workers";
++  const std::string PROP_BLOCK_WORKERS_DEFAULT = "0";
++
++  const std::string PROP_BATCH_BLOCKS = "leveldb.batch_blocks";
++  const std::string PROP_BATCH_BLOCKS_DEFAULT = "32";
++
++  const std::string PROP_PIPELINE_WRITER = "leveldb.pipeline_writer";
++  const std::string PROP_PIPELINE_WRITER_DEFAULT = "false";
++
++  const std::string PROP_POOL_SCOPE = "leveldb.pool_scope";
++  const std::string PROP_POOL_SCOPE_DEFAULT = "builder";
  } // anonymous
  
  namespace ycsbc {
-@@ -168,6 +172,16 @@ void LeveldbDB::GetOptions(const utils::Properties &props, leveldb::Options *opt
+@@ -168,6 +192,53 @@ void LeveldbDB::GetOptions(const utils::Properties &props, leveldb::Options *opt
    if (block_restart_interval > 0) {
      opt->block_restart_interval = block_restart_interval;
    }
@@ -25,6 +45,43 @@ index fe13f6e..3709dc7 100644
 +  if (decouple_flush) {
 +    throw utils::Exception("leveldb.decouple_flush=true, but this binary was built "
 +                           "without YCSB_LEVELDB_DECOUPLE_FLUSH");
++  }
++#endif
++  const int range_workers = std::stoi(props.GetProperty(PROP_RANGE_WORKERS,
++                                                        PROP_RANGE_WORKERS_DEFAULT));
++  const bool range_pause_on_flush =
++      props.GetProperty(PROP_RANGE_PAUSE_ON_FLUSH, PROP_RANGE_PAUSE_ON_FLUSH_DEFAULT) == "true";
++  const int block_workers = std::stoi(props.GetProperty(PROP_BLOCK_WORKERS,
++                                                        PROP_BLOCK_WORKERS_DEFAULT));
++  const int batch_blocks = std::stoi(props.GetProperty(PROP_BATCH_BLOCKS,
++                                                       PROP_BATCH_BLOCKS_DEFAULT));
++  const bool pipeline_writer =
++      props.GetProperty(PROP_PIPELINE_WRITER, PROP_PIPELINE_WRITER_DEFAULT) == "true";
++  const std::string pool_scope = props.GetProperty(PROP_POOL_SCOPE, PROP_POOL_SCOPE_DEFAULT);
++  if (range_workers < 0 || range_workers > 8) {
++    throw utils::Exception("leveldb.range_workers must be 0..8");
++  }
++  if (block_workers < 0 || block_workers > 16) {
++    throw utils::Exception("leveldb.block_workers must be 0..16");
++  }
++  if (batch_blocks < 1 || batch_blocks > 128) {
++    throw utils::Exception("leveldb.batch_blocks must be 1..128");
++  }
++  if (pool_scope != "builder" && pool_scope != "db") {
++    throw utils::Exception("leveldb.pool_scope must be builder or db");
++  }
++#ifdef YCSB_LEVELDB_PTHREAD_COMPACTION
++  opt->key_range_workers = range_workers;
++  opt->key_range_pause_on_flush = range_pause_on_flush;
++  opt->sstable_pipeline_workers = block_workers;
++  opt->sstable_pipeline_batch_blocks = batch_blocks;
++  opt->sstable_pipeline_writer = pipeline_writer;
++  opt->sstable_pipeline_shared = pool_scope == "db";
++#else
++  if (range_workers != 0 || range_pause_on_flush || block_workers != 0 ||
++      pipeline_writer || pool_scope != "builder") {
++    throw utils::Exception("Pthreads compaction properties set, but this binary was "
++                           "built without YCSB_LEVELDB_PTHREAD_COMPACTION");
 +  }
 +#endif
  }

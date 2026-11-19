@@ -2,8 +2,9 @@
 # Flush decoupling measurement with YCSB-cpp (complements run_2x2.sh, which
 # uses db_bench).
 #
-# For every memtable/SSTable size, repetition and flush mode
+# For every memtable/SSTable size, repetition, flush mode
 #   {upstream, shared, decoupled}
+# and compaction mode {single-thread, key-range} (2x2, as run_2x2.sh)
 # a fresh database is loaded and the YCSB core workloads are run on it in
 # the standard order (load, a, b, c, f, d, e).  Each phase is a separate
 # ycsb invocation, so the LevelDB LOG of every phase is kept on its own and
@@ -39,13 +40,17 @@
 #   SCAN_OPS       operationcount for workload e     [OPS / 10]
 #   THREADS        YCSB client threads               [4]
 #   EXTRA_PROPS    extra "-p k=v" arguments for every phase [""]
+#   KEYRANGE_PROPS "k=v" properties enabling key-range compaction, e.g.
+#                  "leveldb.range_workers=8".  If empty, only the
+#                  single-thread compaction column runs.  The upstream mode
+#                  is skipped for key-range.  [""]
 #   FLUSH_MODES    subset/order of flush modes       ["upstream shared decoupled"]
 #   DROP_CACHES    1 = sync + drop page cache before every phase [1]
 #   CPU_LIST       run ycsb under "taskset -c CPU_LIST"  [""]
 #   MONITOR        1 = record iostat/pidstat if installed  [1]
 #
-# Labels are "ycsb-<phase>_mt<M>_sst<S>_single_<mode>_r<N>", so compare.py
-# groups them per phase and size.
+# Labels are "ycsb-<phase>_mt<M>_sst<S>_<single|keyrange>_<mode>_r<N>", so
+# compare.py groups them per phase, size and compaction mode.
 
 set -euo pipefail
 
@@ -65,6 +70,7 @@ OPS="${OPS:-2000000}"
 SCAN_OPS="${SCAN_OPS:-$((OPS / 10))}"
 THREADS="${THREADS:-4}"
 EXTRA_PROPS="${EXTRA_PROPS:-}"
+KEYRANGE_PROPS="${KEYRANGE_PROPS:-}"
 FLUSH_MODES_IN="${FLUSH_MODES:-upstream shared decoupled}"
 DROP_CACHES="${DROP_CACHES:-1}"
 CPU_LIST="${CPU_LIST:-}"
@@ -95,6 +101,9 @@ for m in $FLUSH_MODES_IN; do
 done
 [ "${#FLUSH_MODES[@]}" -gt 0 ] || { echo "no flush modes to run" >&2; exit 1; }
 
+COMPACTION_MODES=("single")
+[ -n "$KEYRANGE_PROPS" ] && COMPACTION_MODES+=("keyrange")
+
 drop_caches() {
   [ "$DROP_CACHES" = 1 ] || return 0
   sync
@@ -112,6 +121,7 @@ SUMMARY="$OUT_DIR/summary.csv"
   echo "# ycsb=$YCSB_BIN ycsb_upstream=$YCSB_UPSTREAM flush_modes=${FLUSH_MODES[*]}"
   echo "# phases=$PHASES sizes=$SIZES reps=$REPS records=$RECORDS ops=$OPS scan_ops=$SCAN_OPS threads=$THREADS"
   echo "# props=$YCSB_PROPS extra_props=$EXTRA_PROPS drop_caches=$DROP_CACHES"
+  echo "# keyrange_props=$KEYRANGE_PROPS"
   echo "# git=$(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
   echo "# kernel=$(uname -r) cpus=$(nproc)"
   echo "# cpu=$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2- | sed 's/^ //')"
@@ -162,7 +172,9 @@ run_phase() {
 for rep in $(seq 1 "$REPS"); do
   for size in $SIZES; do
     mt="${size%%:*}"; sst="${size##*:}"
+    for cmode in "${COMPACTION_MODES[@]}"; do
     for fname in "${FLUSH_MODES[@]}"; do
+      [ "$cmode" = keyrange ] && [ "$fname" = upstream ] && continue
       common=(-db leveldb -P "$YCSB_PROPS"
               -threads "$THREADS" -s
               -p status.interval=5
@@ -175,10 +187,13 @@ for rep in $(seq 1 "$REPS"); do
         shared)    bin="$YCSB_BIN"; common+=(-p leveldb.decouple_flush=false) ;;
         decoupled) bin="$YCSB_BIN"; common+=(-p leveldb.decouple_flush=true) ;;
       esac
+      if [ "$cmode" = keyrange ]; then
+        for kv in $KEYRANGE_PROPS; do common+=(-p "$kv"); done
+      fi
       for kv in $EXTRA_PROPS; do common+=(-p "$kv"); done
       rm -rf "$DB_DIR"
       for phase in $PHASES; do
-        label="ycsb-${phase}_mt${mt}_sst${sst}_single_${fname}_r${rep}"
+        label="ycsb-${phase}_mt${mt}_sst${sst}_${cmode}_${fname}_r${rep}"
         if [ "$phase" = load ]; then
           run_phase "$OUT_DIR/$label" "$label" "$bin" -load \
             -P "$YCSB_WORKLOADS/workloada" "${common[@]}"
@@ -190,6 +205,7 @@ for rep in $(seq 1 "$REPS"); do
             -p "operationcount=$ops"
         fi
       done
+    done
     done
   done
 done
