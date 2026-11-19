@@ -9,6 +9,7 @@
 #include <deque>
 #include <set>
 #include <string>
+#include <thread>
 
 #include "db/dbformat.h"
 #include "db/log_writer.h"
@@ -20,6 +21,7 @@
 
 namespace leveldb {
 
+struct FileMetaData;
 class MemTable;
 class TableCache;
 class Version;
@@ -90,6 +92,44 @@ class DBImpl : public DB {
     InternalKey tmp_storage;   // Used to keep track of compaction progress
   };
 
+  // Measurement counters for the flush decoupling evaluation (proposal §6.2).
+  // They are only read by GetProperty("leveldb.flush-decoupling-stats") and
+  // by the summary line written to the info LOG when the DB is closed; they
+  // never influence behavior.  Time is only sampled when a thread actually
+  // has to wait, so the uncontended paths do not call NowMicros().
+  struct WaitStats {
+    uint64_t count = 0;
+    uint64_t micros = 0;
+    void Add(uint64_t m) {
+      count++;
+      micros += m;
+    }
+  };
+  struct InstrumentationStats {
+    // Manifest-writer token: count = times it was busy on arrival,
+    // micros = total time spent waiting for it.
+    WaitStats flush_token;       // Flush thread in CompactMemTable().
+    WaitStats compaction_token;  // Compaction picking or installing.
+    // Level each flush output was installed at (0..kMaxMemCompactLevel).
+    uint64_t flush_level[config::kMaxMemCompactLevel + 1] = {};
+    // Flushes that PickLevelForMemTableOutput() would have pushed below
+    // level-0 but were kept in level-0 because a compaction was running
+    // (Race 3 fix, decoupled mode only).
+    uint64_t flush_forced_l0 = 0;
+    // Writer stalls in MakeRoomForWrite().
+    WaitStats slowdown;       // 1 ms delay at kL0_SlowdownWritesTrigger.
+    WaitStats memtable_full;  // Waiting for imm_ to be flushed.
+    WaitStats l0_stop;        // Waiting at kL0_StopWritesTrigger.
+    // User payload accepted by Write() (WriteBatch contents), the
+    // denominator of write amplification.
+    uint64_t user_bytes = 0;
+    uint64_t user_writes = 0;
+  };
+
+  // Formats instr_ and stats_ as "key=value" pairs separated by `sep`.
+  std::string FormatInstrumentationStats(char sep)
+      EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+
   // Per level compaction stats.  stats_[level] stores the stats for
   // compactions that produced data for the specified "level".
   struct CompactionStats {
@@ -135,12 +175,40 @@ class DBImpl : public DB {
   Status WriteLevel0Table(MemTable* mem, VersionEdit* edit, Version* base)
       EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
+  // Write the contents of "mem" to a new table file described by *meta.
+  // Releases mutex_ while building.  meta->number is left in
+  // pending_outputs_; the caller must erase it once the file is either
+  // referenced by an installed version or abandoned.
+  Status BuildLevel0Table(MemTable* mem, FileMetaData* meta)
+      EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+
+  // Apply *edit to the VersionSet.  Serializes concurrent installers
+  // (flush thread and compaction thread) with the manifest-writer token,
+  // because VersionSet::LogAndApply() releases mutex_ and does not allow
+  // concurrent callers.
+  Status InstallVersionEdit(VersionEdit* edit) EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+  void ReleaseManifestWriter() EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+  // Wait until no thread holds the manifest-writer token.
+  //
+  // Both functions add the time spent waiting for the token (if any) to
+  // *waits (measurement only, see InstrumentationStats).
+  void AcquireManifestWriter(WaitStats* waits) EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+  void WaitForManifestWriter(WaitStats* waits) EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+
+  bool flush_decoupled() const { return options_.decouple_flush; }
+
   Status MakeRoomForWrite(bool force /* compact even if there is room? */)
       EXCLUSIVE_LOCKS_REQUIRED(mutex_);
   WriteBatch* BuildBatchGroup(Writer** last_writer)
       EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
   void RecordBackgroundError(const Status& s);
+
+  // Body of the dedicated flush thread (only started when
+  // options_.decouple_flush is true).  Sleeps on flush_cv_ until an
+  // immutable memtable appears, flushes it to a level-0 table, wakes up
+  // waiting writers and asks the scheduler whether a compaction is needed.
+  void FlushThreadMain();
 
   void MaybeScheduleCompaction() EXCLUSIVE_LOCKS_REQUIRED(mutex_);
   static void BGWork(void* db);
@@ -200,6 +268,22 @@ class DBImpl : public DB {
   // Has a background compaction been scheduled or is running?
   bool background_compaction_scheduled_ GUARDED_BY(mutex_);
 
+  // Manifest-writer token (Race 1).  True while some thread is between
+  // choosing the content of a VersionEdit that depends on the current
+  // version and finishing VersionSet::LogAndApply() for it.
+  bool manifest_writer_busy_ GUARDED_BY(mutex_);
+  port::CondVar manifest_writer_cv_ GUARDED_BY(mutex_);
+
+  // True from the moment a major compaction (automatic, manual or trivial
+  // move) picks its inputs until its result is installed (Race 3).
+  bool compaction_in_progress_ GUARDED_BY(mutex_);
+
+  // Dedicated flush thread (flush decoupling).  Not joinable when
+  // options_.decouple_flush is false.  The thread sleeps on flush_cv_,
+  // which is signalled when imm_ is created and on shutdown.
+  std::thread flush_thread_;
+  port::CondVar flush_cv_ GUARDED_BY(mutex_);
+
   ManualCompaction* manual_compaction_ GUARDED_BY(mutex_);
 
   VersionSet* const versions_ GUARDED_BY(mutex_);
@@ -208,6 +292,8 @@ class DBImpl : public DB {
   Status bg_error_ GUARDED_BY(mutex_);
 
   CompactionStats stats_[config::kNumLevels] GUARDED_BY(mutex_);
+
+  InstrumentationStats instr_ GUARDED_BY(mutex_);
 };
 
 // Sanitize db options.  The caller should delete result.info_log if

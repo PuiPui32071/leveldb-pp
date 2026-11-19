@@ -231,12 +231,16 @@ Status DBImpl::DoKeyRangeCompaction(CompactionState* compact) {
   const uint64_t create_end = env_->NowMicros();
   // Only this coordinator may flush imm_. CompactMemTable temporarily unlocks
   // mutex_, so allowing multiple workers to call it would race/double-flush.
+  // With decouple_flush the dedicated flush thread owns imm_, so the
+  // coordinator must not flush it as well (same as DoCompactionWork's
+  // allow_imm_preemption).
+  const bool allow_imm_preemption = !flush_decoupled();
   while (true) {
     bool finished = true;
     for (size_t i = 0; i < launched; ++i)
       if (!tasks[i]->done.load(std::memory_order_acquire)) { finished = false; break; }
     if (finished) break;
-    if (has_imm_.load(std::memory_order_relaxed)) {
+    if (allow_imm_preemption && has_imm_.load(std::memory_order_relaxed)) {
       uint64_t imm_start = env_->NowMicros();
       if (gate) {
         std::unique_lock<std::mutex> lock(gate->mu);

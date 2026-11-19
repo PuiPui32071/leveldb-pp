@@ -332,6 +332,7 @@ if(LEVELDB_BUILD_TESTS)
         "db/db_test.cc"
         "db/dbformat_test.cc"
         "db/filename_test.cc"
+        "db/flush_decoupling_test.cc"
         "db/log_test.cc"
         "db/pthread_compaction_test.cc"
         "db/recovery_test.cc"

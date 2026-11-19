@@ -160,6 +160,10 @@ DBImpl::DBImpl(const Options& raw_options, const std::string& dbname)
       seed_(0),
       tmp_batch_(new WriteBatch),
       background_compaction_scheduled_(false),
+      manifest_writer_busy_(false),
+      manifest_writer_cv_(&mutex_),
+      compaction_in_progress_(false),
+      flush_cv_(&mutex_),
       manual_compaction_(nullptr),
       versions_(new VersionSet(dbname_, &options_, table_cache_,
                                &internal_comparator_)) {}
@@ -167,7 +171,24 @@ DBImpl::DBImpl(const Options& raw_options, const std::string& dbname)
 DBImpl::~DBImpl() {
   // Wait for background work to finish.
   mutex_.Lock();
+  // Measurement summary for scripts/flush_decoupling/analyze_log.py.  A new
+  // line; the existing LOG lines are unchanged.  Written before shutdown so
+  // that it is the last record of this session even if background work is
+  // still running.
+  Log(options_.info_log, "FlushDecouplingStats: %s",
+      FormatInstrumentationStats(' ').c_str());
   shutting_down_.store(true, std::memory_order_release);
+  flush_cv_.SignalAll();
+  mutex_.Unlock();
+
+  // Stop the dedicated flush thread (if any) before tearing anything down.
+  // An unfinished imm_ is dropped exactly as in the shared-thread case; its
+  // contents are still in the log and will be recovered on the next open.
+  if (flush_thread_.joinable()) {
+    flush_thread_.join();
+  }
+
+  mutex_.Lock();
   while (background_compaction_scheduled_) {
     background_work_finished_signal_.Wait();
   }
@@ -522,28 +543,36 @@ Status DBImpl::RecoverLogFile(uint64_t log_number, bool last_log,
   return status;
 }
 
+Status DBImpl::BuildLevel0Table(MemTable* mem, FileMetaData* meta) {
+  mutex_.AssertHeld();
+  meta->number = versions_->NewFileNumber();
+  pending_outputs_.insert(meta->number);
+  Iterator* iter = mem->NewIterator();
+  Log(options_.info_log, "Level-0 table #%llu: started",
+      (unsigned long long)meta->number);
+
+  Status s;
+  {
+    mutex_.Unlock();
+    s = BuildTable(dbname_, env_, options_, table_cache_, iter, meta);
+    mutex_.Lock();
+  }
+
+  Log(options_.info_log, "Level-0 table #%llu: %lld bytes %s",
+      (unsigned long long)meta->number, (unsigned long long)meta->file_size,
+      s.ToString().c_str());
+  delete iter;
+  return s;
+}
+
+// Only used during recovery (DB::Open), before any background work can run,
+// so the output can leave pending_outputs_ right away as in upstream LevelDB.
 Status DBImpl::WriteLevel0Table(MemTable* mem, VersionEdit* edit,
                                 Version* base) {
   mutex_.AssertHeld();
   const uint64_t start_micros = env_->NowMicros();
   FileMetaData meta;
-  meta.number = versions_->NewFileNumber();
-  pending_outputs_.insert(meta.number);
-  Iterator* iter = mem->NewIterator();
-  Log(options_.info_log, "Level-0 table #%llu: started",
-      (unsigned long long)meta.number);
-
-  Status s;
-  {
-    mutex_.Unlock();
-    s = BuildTable(dbname_, env_, options_, table_cache_, iter, &meta);
-    mutex_.Lock();
-  }
-
-  Log(options_.info_log, "Level-0 table #%llu: %lld bytes %s",
-      (unsigned long long)meta.number, (unsigned long long)meta.file_size,
-      s.ToString().c_str());
-  delete iter;
+  Status s = BuildLevel0Table(mem, &meta);
   pending_outputs_.erase(meta.number);
 
   // Note that if file_size is zero, the file has been deleted and
@@ -570,22 +599,72 @@ void DBImpl::CompactMemTable() {
   mutex_.AssertHeld();
   assert(imm_ != nullptr);
 
-  // Save the contents of the memtable as a new Table
-  VersionEdit edit;
-  Version* base = versions_->current();
-  base->Ref();
-  Status s = WriteLevel0Table(imm_, &edit, base);
-  base->Unref();
+  // Save the contents of the memtable as a new Table.
+  //
+  // Race 2: the output file stays in pending_outputs_ until the version that
+  // references it has been installed (or the flush has failed).  Otherwise a
+  // concurrent RemoveObsoleteFiles() (e.g. from the compaction thread) could
+  // delete it while LogAndApply() has released mutex_.
+  const uint64_t start_micros = env_->NowMicros();
+  FileMetaData meta;
+  Status s = BuildLevel0Table(imm_, &meta);
 
   if (s.ok() && shutting_down_.load(std::memory_order_acquire)) {
     s = Status::IOError("Deleting DB during memtable compaction");
   }
+
+  // Races 1 and 3: hold the manifest-writer token from choosing the output
+  // level until the new version is installed.  While we hold it, no other
+  // thread can install a version, and BackgroundCompaction() will not pick
+  // compaction inputs from a version that lacks this table.
+  AcquireManifestWriter(&instr_.flush_token);
+
+  // Note that if file_size is zero, the file has been deleted and
+  // should not be added to the manifest.
+  VersionEdit edit;
+  int level = 0;
+  if (s.ok() && meta.file_size > 0) {
+    // Race 3: with a dedicated flush thread a major compaction may be
+    // running concurrently.  Its outputs are not part of current() yet, so
+    // pushing this table below level-0 could make it overlap them.  Only
+    // pick a deeper level when no compaction is in progress.  (Without
+    // decoupling the check is skipped to keep upstream behavior.)
+    const Slice min_user_key = meta.smallest.user_key();
+    const Slice max_user_key = meta.largest.user_key();
+    const int picked = versions_->current()->PickLevelForMemTableOutput(
+        min_user_key, max_user_key);
+    if (!(flush_decoupled() && compaction_in_progress_)) {
+      level = picked;
+    } else if (picked > 0) {
+      instr_.flush_forced_l0++;  // Measurement only.
+    }
+    edit.AddFile(level, meta.number, meta.file_size, meta.smallest,
+                 meta.largest);
+  }
+
+  CompactionStats stats;
+  stats.micros = env_->NowMicros() - start_micros;
+  stats.bytes_written = meta.file_size;
+  stats_[level].Add(stats);
 
   // Replace immutable memtable with the generated Table
   if (s.ok()) {
     edit.SetPrevLogNumber(0);
     edit.SetLogNumber(logfile_number_);  // Earlier logs no longer needed
     s = versions_->LogAndApply(&edit, &mutex_);
+  }
+  ReleaseManifestWriter();
+  pending_outputs_.erase(meta.number);
+
+  if (s.ok() && meta.file_size > 0) {
+    // Measurement: output level and the resulting shape of the tree, so the
+    // LOG has a level-0 file count after every flush (the existing
+    // "compacted to:" / "Moved" lines cover compactions).
+    instr_.flush_level[level]++;
+    VersionSet::LevelSummaryStorage tmp;
+    Log(options_.info_log, "Flush #%llu installed at level-%d: %s",
+        static_cast<unsigned long long>(meta.number), level,
+        versions_->LevelSummary(&tmp));
   }
 
   if (s.ok()) {
@@ -685,6 +764,67 @@ void DBImpl::RecordBackgroundError(const Status& s) {
   }
 }
 
+void DBImpl::FlushThreadMain() {
+  MutexLock l(&mutex_);
+  while (true) {
+    // Sleep until there is an immutable memtable to flush.  After a
+    // background error no more changes are allowed, so keep sleeping
+    // (writers were already woken up by RecordBackgroundError()).
+    while (!shutting_down_.load(std::memory_order_acquire) &&
+           (imm_ == nullptr || !bg_error_.ok())) {
+      flush_cv_.Wait();
+    }
+    if (shutting_down_.load(std::memory_order_acquire)) {
+      break;
+    }
+
+    // (1) imm_ -> level-0 table, (2) install the version edit.
+    CompactMemTable();
+
+    // (3) Wake up writers blocked in MakeRoomForWrite() and callers of
+    // TEST_CompactMemTable() waiting for imm_ to drain.
+    background_work_finished_signal_.SignalAll();
+
+    // (4) The new level-0 table may make a major compaction necessary.
+    MaybeScheduleCompaction();
+  }
+}
+
+void DBImpl::AcquireManifestWriter(WaitStats* waits) {
+  mutex_.AssertHeld();
+  WaitForManifestWriter(waits);
+  manifest_writer_busy_ = true;
+}
+
+void DBImpl::ReleaseManifestWriter() {
+  mutex_.AssertHeld();
+  assert(manifest_writer_busy_);
+  manifest_writer_busy_ = false;
+  manifest_writer_cv_.SignalAll();
+}
+
+void DBImpl::WaitForManifestWriter(WaitStats* waits) {
+  mutex_.AssertHeld();
+  if (!manifest_writer_busy_) return;
+  const uint64_t start = env_->NowMicros();
+  while (manifest_writer_busy_) {
+    manifest_writer_cv_.Wait();
+  }
+  waits->Add(env_->NowMicros() - start);
+}
+
+Status DBImpl::InstallVersionEdit(VersionEdit* edit) {
+  mutex_.AssertHeld();
+  // Race 1: LogAndApply() builds the new version from current() and then
+  // releases mutex_ while writing the MANIFEST.  Two concurrent callers
+  // would both build on the same base and the later AppendVersion() would
+  // drop the other edit, so callers take turns.
+  AcquireManifestWriter(&instr_.compaction_token);
+  Status s = versions_->LogAndApply(edit, &mutex_);
+  ReleaseManifestWriter();
+  return s;
+}
+
 void DBImpl::MaybeScheduleCompaction() {
   mutex_.AssertHeld();
   if (background_compaction_scheduled_) {
@@ -693,9 +833,10 @@ void DBImpl::MaybeScheduleCompaction() {
     // DB is being deleted; no more background compactions
   } else if (!bg_error_.ok()) {
     // Already got an error; no more changes
-  } else if (imm_ == nullptr && manual_compaction_ == nullptr &&
-             !versions_->NeedsCompaction()) {
-    // No work to be done
+  } else if ((imm_ == nullptr || flush_decoupled()) &&
+             manual_compaction_ == nullptr && !versions_->NeedsCompaction()) {
+    // No work to be done.  (With a dedicated flush thread, a pending imm_
+    // is not work for the background compaction thread.)
   } else {
     background_compaction_scheduled_ = true;
     env_->Schedule(&DBImpl::BGWork, this);
@@ -728,10 +869,20 @@ void DBImpl::BackgroundCall() {
 void DBImpl::BackgroundCompaction() {
   mutex_.AssertHeld();
 
-  if (imm_ != nullptr) {
+  // With a dedicated flush thread, imm_ belongs to that thread.
+  if (imm_ != nullptr && !flush_decoupled()) {
     CompactMemTable();
     return;
   }
+
+  // Race 3: never pick compaction inputs while another thread (the flush
+  // thread) is in the middle of installing a version: the table it is adding
+  // may have been placed below level-0 and must be visible to the picker.
+  // From here until the result is installed, compaction_in_progress_ tells
+  // the flush thread to keep its output in level-0.  No unlock happens
+  // between the wait and the pick below.
+  WaitForManifestWriter(&instr_.compaction_token);
+  compaction_in_progress_ = true;
 
   Compaction* c;
   bool is_manual = (manual_compaction_ != nullptr);
@@ -762,7 +913,7 @@ void DBImpl::BackgroundCompaction() {
     c->edit()->RemoveFile(c->level(), f->number);
     c->edit()->AddFile(c->level() + 1, f->number, f->file_size, f->smallest,
                        f->largest);
-    status = versions_->LogAndApply(c->edit(), &mutex_);
+    status = InstallVersionEdit(c->edit());
     if (!status.ok()) {
       RecordBackgroundError(status);
     }
@@ -782,6 +933,7 @@ void DBImpl::BackgroundCompaction() {
     RemoveObsoleteFiles();
   }
   delete c;
+  compaction_in_progress_ = false;
 
   if (status.ok()) {
     // Done
@@ -912,7 +1064,7 @@ Status DBImpl::InstallCompactionResults(CompactionState* compact) {
     compact->compaction->edit()->AddFile(level + 1, out.number, out.file_size,
                                          out.smallest, out.largest);
   }
-  return versions_->LogAndApply(compact->compaction->edit(), &mutex_);
+  return InstallVersionEdit(compact->compaction->edit());
 }
 
 #include "db/key_range_compaction.inc"
@@ -923,6 +1075,8 @@ Status DBImpl::DoCompactionWork(CompactionState* compact) {
   }
   const uint64_t start_micros = env_->NowMicros();
   int64_t imm_micros = 0;  // Micros spent doing imm_ compactions
+  // With a dedicated flush thread, never pause the merge to flush imm_.
+  const bool allow_imm_preemption = !flush_decoupled();
 
   Log(options_.info_log, "Compacting %d@%d + %d@%d files",
       compact->compaction->num_input_files(0), compact->compaction->level(),
@@ -950,8 +1104,9 @@ Status DBImpl::DoCompactionWork(CompactionState* compact) {
   bool has_current_user_key = false;
   SequenceNumber last_sequence_for_key = kMaxSequenceNumber;
   while (input->Valid() && !shutting_down_.load(std::memory_order_acquire)) {
-    // Prioritize immutable compaction work
-    if (has_imm_.load(std::memory_order_relaxed)) {
+    // Prioritize immutable compaction work (the "preemption" point that
+    // flush decoupling removes).
+    if (allow_imm_preemption && has_imm_.load(std::memory_order_relaxed)) {
       const uint64_t imm_start = env_->NowMicros();
       mutex_.Lock();
       if (imm_ != nullptr) {
@@ -1249,6 +1404,8 @@ Status DBImpl::Write(const WriteOptions& options, WriteBatch* updates) {
   Writer* last_writer = &w;
   if (status.ok() && updates != nullptr) {  // nullptr batch is for compactions
     WriteBatch* write_batch = BuildBatchGroup(&last_writer);
+    instr_.user_bytes += WriteBatchInternal::ByteSize(write_batch);
+    instr_.user_writes += WriteBatchInternal::Count(write_batch);
     WriteBatchInternal::SetSequence(write_batch, last_sequence + 1);
     last_sequence += WriteBatchInternal::Count(write_batch);
 
@@ -1371,10 +1528,12 @@ Status DBImpl::MakeRoomForWrite(bool force) {
       // individual write by 1ms to reduce latency variance.  Also,
       // this delay hands over some CPU to the compaction thread in
       // case it is sharing the same core as the writer.
+      const uint64_t start = env_->NowMicros();
       mutex_.Unlock();
       env_->SleepForMicroseconds(1000);
       allow_delay = false;  // Do not delay a single write more than once
       mutex_.Lock();
+      instr_.slowdown.Add(env_->NowMicros() - start);
     } else if (!force &&
                (mem_->ApproximateMemoryUsage() <= options_.write_buffer_size)) {
       // There is room in current memtable
@@ -1383,11 +1542,15 @@ Status DBImpl::MakeRoomForWrite(bool force) {
       // We have filled up the current memtable, but the previous
       // one is still being compacted, so we wait.
       Log(options_.info_log, "Current memtable full; waiting...\n");
+      const uint64_t start = env_->NowMicros();
       background_work_finished_signal_.Wait();
+      instr_.memtable_full.Add(env_->NowMicros() - start);
     } else if (versions_->NumLevelFiles(0) >= config::kL0_StopWritesTrigger) {
       // There are too many level-0 files.
       Log(options_.info_log, "Too many L0 files; waiting...\n");
+      const uint64_t start = env_->NowMicros();
       background_work_finished_signal_.Wait();
+      instr_.l0_stop.Add(env_->NowMicros() - start);
     } else {
       // Attempt to switch to a new memtable and trigger compaction of old
       assert(versions_->PrevLogNumber() == 0);
@@ -1423,10 +1586,62 @@ Status DBImpl::MakeRoomForWrite(bool force) {
       mem_ = new MemTable(internal_comparator_);
       mem_->Ref();
       force = false;  // Do not force another compaction if have room
-      MaybeScheduleCompaction();
+      if (flush_decoupled()) {
+        // Hand imm_ to the dedicated flush thread instead of the shared
+        // background compaction thread.
+        flush_cv_.Signal();
+      } else {
+        MaybeScheduleCompaction();
+      }
     }
   }
   return s;
+}
+
+std::string DBImpl::FormatInstrumentationStats(char sep) {
+  mutex_.AssertHeld();
+  std::string r;
+  char buf[100];
+  auto add = [&](const char* key, uint64_t v) {
+    if (!r.empty()) r.push_back(sep);
+    std::snprintf(buf, sizeof(buf), "%s=%llu", key,
+                  static_cast<unsigned long long>(v));
+    r.append(buf);
+  };
+  add("decoupled", flush_decoupled() ? 1 : 0);
+  add("user_writes", instr_.user_writes);
+  add("user_bytes", instr_.user_bytes);
+  add("flush_token_waits", instr_.flush_token.count);
+  add("flush_token_wait_micros", instr_.flush_token.micros);
+  add("compaction_token_waits", instr_.compaction_token.count);
+  add("compaction_token_wait_micros", instr_.compaction_token.micros);
+  for (int level = 0; level <= config::kMaxMemCompactLevel; level++) {
+    std::snprintf(buf, sizeof(buf), "flush_level%d", level);
+    add(std::string(buf).c_str(), instr_.flush_level[level]);
+  }
+  add("flush_forced_l0", instr_.flush_forced_l0);
+  add("slowdown_count", instr_.slowdown.count);
+  add("slowdown_micros", instr_.slowdown.micros);
+  add("memtable_full_waits", instr_.memtable_full.count);
+  add("memtable_full_wait_micros", instr_.memtable_full.micros);
+  add("l0_stop_waits", instr_.l0_stop.count);
+  add("l0_stop_wait_micros", instr_.l0_stop.micros);
+  // stats_[level]: level-L output of flushes and compactions.  Flushes add
+  // only bytes_written, so sum(written) / user_bytes is write amplification.
+  for (int level = 0; level < config::kNumLevels; level++) {
+    const CompactionStats& st = stats_[level];
+    if (st.micros == 0 && st.bytes_read == 0 && st.bytes_written == 0) {
+      continue;
+    }
+    std::string key;
+    std::snprintf(buf, sizeof(buf), "L%d_micros", level);
+    add((key = buf).c_str(), st.micros);
+    std::snprintf(buf, sizeof(buf), "L%d_bytes_read", level);
+    add((key = buf).c_str(), st.bytes_read);
+    std::snprintf(buf, sizeof(buf), "L%d_bytes_written", level);
+    add((key = buf).c_str(), st.bytes_written);
+  }
+  return r;
 }
 
 bool DBImpl::GetProperty(const Slice& property, std::string* value) {
@@ -1469,6 +1684,10 @@ bool DBImpl::GetProperty(const Slice& property, std::string* value) {
         value->append(buf);
       }
     }
+    return true;
+  } else if (in == "flush-decoupling-stats") {
+    *value = FormatInstrumentationStats('\n');
+    value->push_back('\n');
     return true;
   } else if (in == "sstables") {
     *value = versions_->current()->DebugString();
@@ -1552,10 +1771,15 @@ Status DB::Open(const Options& options, const std::string& dbname, DB** dbptr) {
   if (s.ok() && save_manifest) {
     edit.SetPrevLogNumber(0);  // No older logs needed after recovery.
     edit.SetLogNumber(impl->logfile_number_);
-    s = impl->versions_->LogAndApply(&edit, &impl->mutex_);
+    s = impl->InstallVersionEdit(&edit);
   }
   if (s.ok()) {
     impl->RemoveObsoleteFiles();
+    if (impl->flush_decoupled()) {
+      // Started while holding mutex_; the thread blocks on it until Open()
+      // returns.  Recovery flushes above ran on this thread.
+      impl->flush_thread_ = std::thread(&DBImpl::FlushThreadMain, impl);
+    }
     impl->MaybeScheduleCompaction();
   }
   impl->mutex_.Unlock();

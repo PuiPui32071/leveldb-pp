@@ -144,6 +144,10 @@ static bool FLAGS_sstable_pipeline_writer = false;
 // (Options::sstable_pipeline_shared).
 static bool FLAGS_sstable_pipeline_shared = false;
 
+// If true, run memtable flushes on a dedicated flush thread
+// (Options::decouple_flush).
+static bool FLAGS_decouple_flush = false;
+
 // If true, use compression.
 static bool FLAGS_compression = true;
 
@@ -361,6 +365,13 @@ class Stats {
     if (FLAGS_histogram) {
       std::fprintf(stdout, "Microseconds per op:\n%s\n",
                    hist_.ToString().c_str());
+      // One machine-readable line for scripts/flush_decoupling.
+      std::fprintf(stdout,
+                   "Percentiles: P50: %.2f P99: %.2f P99.9: %.2f "
+                   "P99.99: %.2f Max: %.2f\n",
+                   hist_.Percentile(50), hist_.Percentile(99),
+                   hist_.Percentile(99.9), hist_.Percentile(99.99),
+                   hist_.Percentile(100));
     }
     std::fflush(stdout);
   }
@@ -481,6 +492,9 @@ class Benchmark {
                  FLAGS_sstable_pipeline_batch_blocks,
                  FLAGS_sstable_pipeline_writer ? ", writer" : "",
                  FLAGS_sstable_pipeline_shared ? ", shared pool" : "");
+    std::fprintf(stdout, "Flush:      %s\n",
+                 FLAGS_decouple_flush ? "dedicated flush thread (decoupled)"
+                                      : "shared background thread");
     std::fprintf(stdout, "RawSize:    %.1f MB (estimated)\n",
                  ((static_cast<int64_t>(kKeySize + FLAGS_value_size) * num_) /
                   1048576.0));
@@ -853,6 +867,7 @@ class Benchmark {
     options.sstable_pipeline_batch_blocks = FLAGS_sstable_pipeline_batch_blocks;
     options.sstable_pipeline_writer = FLAGS_sstable_pipeline_writer;
     options.sstable_pipeline_shared = FLAGS_sstable_pipeline_shared;
+    options.decouple_flush = FLAGS_decouple_flush;
     options.compression =
         FLAGS_compression ? kSnappyCompression : kNoCompression;
     Status s = DB::Open(options, FLAGS_db, &db_);
@@ -1152,6 +1167,9 @@ int main(int argc, char** argv) {
                    1 &&
                (n == 0 || n == 1)) {
       FLAGS_sstable_pipeline_shared = n;
+    } else if (sscanf(argv[i], "--decouple_flush=%d%c", &n, &junk) == 1 &&
+               (n == 0 || n == 1)) {
+      FLAGS_decouple_flush = n;
     } else if (sscanf(argv[i], "--compression=%d%c", &n, &junk) == 1 &&
                (n == 0 || n == 1)) {
       FLAGS_compression = n;
