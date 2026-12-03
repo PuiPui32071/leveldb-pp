@@ -14,7 +14,16 @@ struct RangeFlushGate {
   int finished = 0;  // workers that returned
 };
 
+// PP_final: shared observer publication; absent in normal operation.
+static void RangeNotify(const std::shared_ptr<RangeBackendObserver>& observer,
+                        RangeBackendEvent event) {
+  if (observer && observer->notify) observer->notify(event);
+}
+
 struct DBImpl::RangeCompactionTask {
+  // PP_final
+  std::shared_ptr<RangeBackendObserver> observer;
+  int id = -1, ranges = 0, team = 0;
   RangeFlushGate* gate = nullptr;
   DBImpl* db;
   CompactionState* compact;
@@ -38,6 +47,8 @@ void* DBImpl::RangeCompactionWorker(void* argument) {
   RangeCompactionTask* task = static_cast<RangeCompactionTask*>(argument);
   const uint64_t cpu_start = RangeThreadCpuNs();
   task->begin_micros = task->db->env_->NowMicros();
+  // PP_final
+  RangeNotify(task->observer, {"WorkerStart", task->id, task->ranges, task->team});
   task->status = task->db->RunCompactionRange(task);
   task->end_micros = task->db->env_->NowMicros();
   task->cpu_ns = RangeThreadCpuNs() - cpu_start;
@@ -48,6 +59,8 @@ void* DBImpl::RangeCompactionWorker(void* argument) {
     ++task->gate->finished;
     task->gate->cv.notify_all();
   }
+  // PP_final: original done/finished publication precedes this observation.
+  RangeNotify(task->observer, {"WorkerFinished", task->id, task->ranges, task->team});
   return nullptr;
 }
 
@@ -139,6 +152,8 @@ Status DBImpl::RunCompactionRange(RangeCompactionTask* task) {
 
 Status DBImpl::DoKeyRangeCompaction(CompactionState* compact) {
   mutex_.AssertHeld();
+  // PP_final: pin observer lifetime before releasing the DB mutex.
+  const auto observer = range_observer_;
   const uint64_t start = env_->NowMicros();
   if (snapshots_.empty()) compact->smallest_snapshot = versions_->LastSequence();
   else compact->smallest_snapshot = snapshots_.oldest()->sequence_number();
@@ -207,6 +222,8 @@ Status DBImpl::DoKeyRangeCompaction(CompactionState* compact) {
   for (size_t i = 0; i <= bounds.size(); ++i) {
     std::unique_ptr<RangeCompactionTask> task(new RangeCompactionTask);
     task->db = this; task->cancel = &cancel;
+    // PP_final
+    task->observer = observer; task->id = static_cast<int>(i);
     task->compact = new CompactionState(original->CloneForRange());
     task->compact->smallest_snapshot = compact->smallest_snapshot;
     task->gate = gate.get();
@@ -218,17 +235,15 @@ Status DBImpl::DoKeyRangeCompaction(CompactionState* compact) {
   mutex_.Unlock();
   const uint64_t work_start = env_->NowMicros();
   uint64_t imm_micros = 0, pause_wait_micros = 0;
-  std::vector<pthread_t> threads(tasks.size());
+  // PP_final: both backends run the same loop on the original coordinator.
   size_t launched = 0;
-  for (; launched < tasks.size(); ++launched) {
-    int error = pthread_create(&threads[launched], nullptr, &DBImpl::RangeCompactionWorker,
-                               tasks[launched].get());
-    if (error != 0) {
-      status = Status::IOError("pthread_create", std::to_string(error));
-      cancel.store(true, std::memory_order_release); break;
-    }
-  }
-  const uint64_t create_end = env_->NowMicros();
+  int actual_team = 0;
+  const int requested_team = static_cast<int>(tasks.size()) + 1;
+  uint64_t create_end = work_start, join_start = work_start;
+  for (auto& task : tasks) task->ranges = static_cast<int>(tasks.size());
+  RangeNotify(observer, {"PlanReady", -1, static_cast<int>(tasks.size()), 0, 0, 0, &bounds});
+  auto coordinate = [&] {
+    RangeNotify(observer, {"CoordinatorStart", -1, static_cast<int>(launched), actual_team});
   // Only this coordinator may flush imm_. CompactMemTable temporarily unlocks
   // mutex_, so allowing multiple workers to call it would race/double-flush.
   while (true) {
@@ -241,12 +256,29 @@ Status DBImpl::DoKeyRangeCompaction(CompactionState* compact) {
       if (gate) {
         std::unique_lock<std::mutex> lock(gate->mu);
         gate->pause.store(true, std::memory_order_release);
+        // PP_final: observer waits never hold the gate mutex.
+        if (observer) {
+          lock.unlock();
+          RangeNotify(observer, {"GatePauseRequested", -1, static_cast<int>(launched), actual_team});
+          lock.lock();
+        }
         gate->cv.wait(lock, [&] { return gate->parked + gate->finished == static_cast<int>(launched); });
         pause_wait_micros += env_->NowMicros() - imm_start;
       }
+      // PP_final: workers are quiescent before taking the DB mutex.
+      if (gate) {
+        int parked, finished_count;
+        { std::lock_guard<std::mutex> lock(gate->mu);
+          parked = gate->parked; finished_count = gate->finished; }
+        RangeNotify(observer, {"GateQuiescent", -1, static_cast<int>(launched), actual_team,
+                               parked, finished_count});
+      }
       mutex_.Lock();
       if (imm_ != nullptr && bg_error_.ok()) {
+        // PP_final: record only; these two callbacks run under the DB mutex.
+        RangeNotify(observer, {"FlushBegin", -1, static_cast<int>(launched), actual_team});
         CompactMemTable();
+        RangeNotify(observer, {"FlushEnd", -1, static_cast<int>(launched), actual_team});
         background_work_finished_signal_.SignalAll();
       }
       if (!bg_error_.ok()) cancel.store(true, std::memory_order_release);
@@ -256,13 +288,77 @@ Status DBImpl::DoKeyRangeCompaction(CompactionState* compact) {
         gate->pause.store(false, std::memory_order_release);
         gate->cv.notify_all();
       }
+      // PP_final
+      if (gate) RangeNotify(observer, {"GateReleased", -1, static_cast<int>(launched), actual_team});
       imm_micros += env_->NowMicros() - imm_start;
     } else {
       env_->SleepForMicroseconds(1000);
     }
   }
-  const uint64_t join_start = env_->NowMicros();
+    // PP_final: no gate waiter survives execution, including cancellation.
+    if (gate) {
+      std::lock_guard<std::mutex> lock(gate->mu);
+      gate->pause.store(false, std::memory_order_release);
+      gate->cv.notify_all();
+    }
+    RangeNotify(observer, {"CoordinatorFinished", -1, static_cast<int>(launched), actual_team});
+  };
+#if LEVELDB_RANGE_OPENMP
+  // PP_final: primary 0 remains the coordinator; no tasks can starve its lane.
+  // Do not change OMP_DYNAMIC, thread limits, or nesting settings globally.
+  if (omp_get_level() != 0) {
+    status = Status::IOError("OpenMP range backend rejects nested invocation");
+    cancel.store(true, std::memory_order_release);
+    create_end = join_start = env_->NowMicros();
+    RangeNotify(observer, {"TeamRejected", -1, static_cast<int>(tasks.size()), 0});
+  } else {
+#pragma omp parallel num_threads(requested_team) shared(actual_team, launched, status, create_end, join_start)
+    {
+#pragma omp master
+      {
+        actual_team = omp_get_num_threads();
+        create_end = env_->NowMicros();
+        if (actual_team != requested_team) {
+          status = Status::IOError("Insufficient OpenMP range team",
+              std::to_string(actual_team) + "/" + std::to_string(requested_team));
+          cancel.store(true, std::memory_order_release);
+          RangeNotify(observer, {"TeamRejected", -1, static_cast<int>(tasks.size()), actual_team});
+        } else {
+          launched = tasks.size();
+          for (auto& task : tasks) task->team = actual_team;
+          RangeNotify(observer, {"TeamReady", -1, static_cast<int>(launched), actual_team});
+        }
+      }
+      // Validate the entire team before ANY worker touches its input/output.
+#pragma omp barrier
+      if (actual_team == requested_team) {
+        const int lane = omp_get_thread_num();
+        if (lane == 0) coordinate();
+        else RangeCompactionWorker(tasks[lane - 1].get());
+      }
+#pragma omp master
+      { join_start = env_->NowMicros(); }
+      // Implicit join includes finished publication; original thread resumes.
+    }
+  }
+#else
+  // PP_final: retain Pthreads launch/partial-failure/join semantics.
+  std::vector<pthread_t> threads(tasks.size());
+  for (; launched < tasks.size(); ++launched) {
+    int error = pthread_create(&threads[launched], nullptr, &DBImpl::RangeCompactionWorker,
+                               tasks[launched].get());
+    if (error != 0) {
+      status = Status::IOError("pthread_create", std::to_string(error));
+      cancel.store(true, std::memory_order_release); break;
+    }
+  }
+  create_end = env_->NowMicros();
+  coordinate();
+  join_start = env_->NowMicros();
   for (size_t i = 0; i < launched; ++i) pthread_join(threads[i], nullptr);
+#endif
+  // PP_final: aggregation, Version lifetime, and installation stay on caller.
+  RangeNotify(observer, {"ExecutionJoined", -1, static_cast<int>(launched), actual_team});
   for (size_t i = 0; i < launched; ++i)
     if (!tasks[i]->status.ok() && status.ok()) status = tasks[i]->status;
   const uint64_t work_end = env_->NowMicros();
@@ -289,7 +385,11 @@ Status DBImpl::DoKeyRangeCompaction(CompactionState* compact) {
     }
   }
   const uint64_t install_start = env_->NowMicros();
-  if (status.ok()) status = InstallCompactionResults(compact);
+  // PP_final: observation only; this event is under the DB mutex.
+  if (status.ok()) {
+    RangeNotify(observer, {"InstallAttempt", -1, static_cast<int>(launched), actual_team});
+    status = InstallCompactionResults(compact);
+  }
   const uint64_t install_end = env_->NowMicros();
   if (!status.ok()) RecordBackgroundError(status);
   CompactionStats stats;
@@ -307,6 +407,10 @@ Status DBImpl::DoKeyRangeCompaction(CompactionState* compact) {
   std::ostringstream log;
   log << "KEY_RANGE {\"level\":" << original->level()
       << ",\"requested\":" << options_.key_range_workers
+      // PP_final: existing KEY_RANGE fields retain their original meaning.
+      << ",\"backend\":\"" << (LEVELDB_RANGE_OPENMP ? "OPENMP" : "PTHREAD") << "\""
+      << ",\"team_size\":" << actual_team
+      << ",\"team_requested\":" << requested_team
       << ",\"actual\":" << tasks.size() << ",\"input_file_bytes\":" << stats.bytes_read
       << ",\"partition_us\":" << partition_end-start
       << ",\"create_us\":" << create_end-work_start

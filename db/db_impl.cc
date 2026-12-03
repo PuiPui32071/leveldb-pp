@@ -19,6 +19,12 @@
 #include <pthread.h>
 #include <time.h>
 
+// PP_final: OpenMP is used only by the selected range backend.
+#if LEVELDB_RANGE_OPENMP
+#include <omp.h>
+#endif
+#include "db/range_backend_observer.h"
+
 #include "db/builder.h"
 #include "db/db_iter.h"
 #include "db/dbformat.h"
@@ -916,6 +922,13 @@ Status DBImpl::InstallCompactionResults(CompactionState* compact) {
 }
 
 #include "db/key_range_compaction.inc"
+
+// PP_final
+void DBImpl::TEST_SetRangeBackendObserver(
+    std::shared_ptr<RangeBackendObserver> observer) {
+  MutexLock lock(&mutex_);
+  range_observer_ = std::move(observer);
+}
 
 Status DBImpl::DoCompactionWork(CompactionState* compact) {
   if (options_.key_range_workers > 0 && options_.key_range_workers <= 8) {

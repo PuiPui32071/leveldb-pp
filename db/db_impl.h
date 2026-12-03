@@ -7,6 +7,8 @@
 
 #include <atomic>
 #include <deque>
+// PP_final
+#include <memory>
 #include <set>
 #include <string>
 
@@ -25,6 +27,8 @@ class TableCache;
 class Version;
 class VersionEdit;
 class VersionSet;
+// PP_final
+struct RangeBackendObserver;
 
 class DBImpl : public DB {
  public:
@@ -56,6 +60,16 @@ class DBImpl : public DB {
 
   // Force current memtable contents to be compacted.
   Status TEST_CompactMemTable();
+
+  // PP_final: per-DB observer lifetime is pinned for each compaction.
+  void TEST_SetRangeBackendObserver(std::shared_ptr<RangeBackendObserver>);
+  bool TEST_IsShuttingDown() const {
+    return shutting_down_.load(std::memory_order_acquire);
+  }
+  // PP_final: inject shutdown without destroying a DB with active API callers.
+  void TEST_RequestRangeShutdown() {
+    shutting_down_.store(true, std::memory_order_release);
+  }
 
   // Return an internal iterator over the current state of the database.
   // The keys of this iterator are internal keys (see format.h).
@@ -177,6 +191,8 @@ class DBImpl : public DB {
 
   // State below is protected by mutex_
   port::Mutex mutex_;
+  // PP_final: only copied/replaced under mutex_; callbacks use a pinned copy.
+  std::shared_ptr<RangeBackendObserver> range_observer_ GUARDED_BY(mutex_);
   std::atomic<bool> shutting_down_;
   port::CondVar background_work_finished_signal_ GUARDED_BY(mutex_);
   MemTable* mem_;

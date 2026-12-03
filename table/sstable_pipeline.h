@@ -11,6 +11,10 @@
 #include <sstream>
 #include <string>
 #include <vector>
+// PP_final: the asynchronous host owns one persistent OpenMP compression team.
+#if LEVELDB_BLOCK_OPENMP
+#include <omp.h>
+#endif
 #include "leveldb/options.h"
 #include "leveldb/status.h"
 #include "port/port.h"
@@ -69,11 +73,26 @@ class PipelinePool {
     const uint64_t start = diagnostics_ ? PipelineClock() : 0;
     created_ns_ = start;
     if (workers < 1 || workers > 64) { valid_ = false; return; }
+    // PP_final: a host thread keeps the region alive while the producer returns
+    // to Add/Submit. No per-batch fork/join, drain, or nested producer region.
+#if LEVELDB_BLOCK_OPENMP
+    requested_workers_ = workers;
+    pthread_t host;
+    if (PipelineCreate(&host, TeamEntry, this)) {
+      valid_ = false;
+    } else {
+      threads_.push_back(host);
+      pthread_mutex_lock(&mutex_);
+      while (!team_ready_) pthread_cond_wait(&complete_, &mutex_);
+      pthread_mutex_unlock(&mutex_);
+    }
+#else
     for (int i = 0; i < workers; ++i) {
       pthread_t thread;
       if (PipelineCreate(&thread, Entry, this)) { valid_ = false; break; }
       threads_.push_back(thread);
     }
+#endif
     create_ns_ = diagnostics_ ? PipelineClock() - start : 0;
     if (!valid_) Stop();
   }
@@ -111,6 +130,13 @@ class PipelinePool {
     pthread_mutex_lock(&mutex_);
     std::ostringstream out; out << "{\"pool_id\":" << id_
       << ",\"workers\":" << capacity_/2 << ",\"start_ns\":" << created_ns_
+      // PP_final: requested team and admitted lanes are distinct evidence.
+#if LEVELDB_BLOCK_OPENMP
+      << ",\"backend\":\"OPENMP\",\"actual_team_size\":" << actual_workers_
+      << ",\"host_threads\":1"
+#else
+      << ",\"backend\":\"PTHREAD\""
+#endif
       << ",\"snapshot_ns\":" << (stopped_ns_ ? stopped_ns_ : PipelineClock())
       << ",\"create_ns\":" << create_ns_ << ",\"busy_ns\":" << busy_ns_
       << ",\"empty_wait_ns\":" << wait_ns_ << ",\"cpu_ns\":" << cpu_ns_
@@ -119,6 +145,35 @@ class PipelinePool {
     out << "]}"; pthread_mutex_unlock(&mutex_); return out.str();
   }
  private:
+  // PP_final: admission precedes all queue consumption. A reduced team rejects
+  // pool construction, and the ordinary TableBuilder error path owns cleanup.
+#if LEVELDB_BLOCK_OPENMP
+  static void* TeamEntry(void* p) {
+    auto* pool = static_cast<PipelinePool*>(p);
+    bool admitted = false;
+#pragma omp parallel num_threads(pool->requested_workers_) shared(admitted)
+    {
+#pragma omp master
+      {
+        pool->actual_workers_ = omp_get_num_threads();
+        admitted = pool->actual_workers_ == pool->requested_workers_;
+      }
+#pragma omp barrier
+#pragma omp master
+      {
+        pthread_mutex_lock(&pool->mutex_);
+        pool->valid_ = admitted;
+        pool->team_ready_ = true;
+        pthread_cond_broadcast(&pool->complete_);
+        pthread_mutex_unlock(&pool->mutex_);
+      }
+      if (admitted) pool->Run();
+    }
+    return nullptr;
+  }
+  int requested_workers_ = 0, actual_workers_ = 0;
+  bool team_ready_ = false;
+#endif
   static void* Entry(void* p) { static_cast<PipelinePool*>(p)->Run(); return nullptr; }
   void Run() {
     for (;;) {

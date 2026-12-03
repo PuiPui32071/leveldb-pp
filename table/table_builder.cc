@@ -40,7 +40,8 @@ struct TableBuilder::Rep {
     } else if (opt.sstable_pipeline_workers > 0) {
       pool = opt.sstable_pipeline_shared ? opt.sstable_shared_pool :
           std::make_shared<PipelinePool>(opt.sstable_pipeline_workers, opt.sstable_pipeline_diagnostics);
-      if (!pool || !pool->valid()) status = Status::IOError("pthread_create failed");
+      // PP_final: includes launcher failure and OpenMP team admission failure.
+      if (!pool || !pool->valid()) status = Status::IOError("block worker pool startup failed");
       current_batch.reset(new PipelineBatch);
       if (status.ok() && opt.sstable_pipeline_writer) {
         writer.reset(new PipelineWriter(2 * opt.sstable_pipeline_workers));

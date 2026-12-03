@@ -1,0 +1,53 @@
+{
+  "reference_commit": "8697ca1612ad9101b55a254f1ca1090d16c6bab9",
+  "stock_commit": "bb74ef739973a70ca9f0d90788a1da89b788c0ad",
+  "experiment_source_archive_sha256": "8482aa0979c2ec497bb5b066e80fba1efdea0cde006800660a421934f7ac7644",
+  "experiment_source_files_verified": 624,
+  "note": "Experiment snapshot alias step12.tar.gz contains approved Step14 source. Git normalizes text line endings; hashes below distinguish original experiment bytes from LF-normalized source.",
+  "files": {
+    "CMakeLists.txt": {
+      "experiment_sha256": "c4af78b5b9d65df93dbc9fe25c9521cc8b2ad3331e1bb548a3a2e14d5b05525a",
+      "lf_sha256": "f18cf85fa9302836c7a6149aa9dc46a9fd0c7cc4ab7137a1d7a3e37c14378be4"
+    },
+    "db/db_impl.cc": {
+      "experiment_sha256": "b1310f1e3d49d6ca7b00a177adc9070a9796ba6aa4b2cb5d213407254b0d10c7",
+      "lf_sha256": "69f6170fbda7f39e7601a547ce74984f98ff4b194efb07feffc6ad3d9894c7b2"
+    },
+    "db/db_impl.h": {
+      "experiment_sha256": "fd20fec6320b963d325249c059f266550e03405f3451662bc81a6055923eb120",
+      "lf_sha256": "e70748c6be3a53b98a8b8519bbca3e9c832d91108ebbde7871014983fa5c95a8"
+    },
+    "db/key_range_compaction.inc": {
+      "experiment_sha256": "281463fd456c8add73d82f204c08bc9998a910817a6b424719be2dcf70a9f5e5",
+      "lf_sha256": "281463fd456c8add73d82f204c08bc9998a910817a6b424719be2dcf70a9f5e5"
+    },
+    "db/range_backend_observer.h": {
+      "experiment_sha256": "4676e8f8aa546016385c8ee41cc93d0a1ae1f97de60b2bb38460730184e93298",
+      "lf_sha256": "4676e8f8aa546016385c8ee41cc93d0a1ae1f97de60b2bb38460730184e93298"
+    },
+    "db/range_backend_test.cc": {
+      "experiment_sha256": "f5db1eb0da599b7db952a1b8a08eb018b7fb23f11a3e42ea52f97347d2f7a0f2",
+      "lf_sha256": "f5db1eb0da599b7db952a1b8a08eb018b7fb23f11a3e42ea52f97347d2f7a0f2"
+    },
+    "debugging/step12/fixture_data.h": {
+      "experiment_sha256": "c9735b2d386101c4fe1efede9322306a5bf7ed2d5c114c98e67c9839ab0eac2b",
+      "lf_sha256": "c9735b2d386101c4fe1efede9322306a5bf7ed2d5c114c98e67c9839ab0eac2b"
+    },
+    "debugging/step12/stock_reader.cc": {
+      "experiment_sha256": "4c9f2c7d106d5ff5c8587ae6c22781b4a6433031a115941e484573c0590fa373",
+      "lf_sha256": "4c9f2c7d106d5ff5c8587ae6c22781b4a6433031a115941e484573c0590fa373"
+    },
+    "table/block_backend_test.cc": {
+      "experiment_sha256": "24c30ff9099acca35ece351f3379c9f779948b55537f9b158e3e70b508e96729",
+      "lf_sha256": "24c30ff9099acca35ece351f3379c9f779948b55537f9b158e3e70b508e96729"
+    },
+    "table/sstable_pipeline.h": {
+      "experiment_sha256": "4c6d49cfe4f55a135b7c3f97b1d9bed791248aa6a18e9c0338f25b1b062851c3",
+      "lf_sha256": "62d7a86817e02cb3f9aef20edf87169d84d274b02b376a619fcb89701f4fd353"
+    },
+    "table/table_builder.cc": {
+      "experiment_sha256": "83d76338d6390ab6f73a049726075f351de9e4cb337453b461e6b43ab79b5046",
+      "lf_sha256": "1623405ce8663c4a69650b35b353765decfc6acfe4add293278c4999f51efaea"
+    }
+  }
+}

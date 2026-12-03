@@ -285,6 +285,32 @@ endif(HAVE_TCMALLOC)
 find_package(Threads REQUIRED)
 target_link_libraries(leveldb Threads::Threads)
 
+# PP_final: one algorithm, independently selectable range execution backends.
+set(LEVELDB_RANGE_BACKEND "PTHREAD" CACHE STRING "Range backend: PTHREAD or OPENMP")
+set_property(CACHE LEVELDB_RANGE_BACKEND PROPERTY STRINGS PTHREAD OPENMP)
+if(LEVELDB_RANGE_BACKEND STREQUAL "OPENMP")
+  find_package(OpenMP REQUIRED COMPONENTS CXX)
+  target_link_libraries(leveldb OpenMP::OpenMP_CXX)
+  target_compile_definitions(leveldb PUBLIC LEVELDB_RANGE_OPENMP=1)
+elseif(LEVELDB_RANGE_BACKEND STREQUAL "PTHREAD")
+  target_compile_definitions(leveldb PUBLIC LEVELDB_RANGE_OPENMP=0)
+else()
+  message(FATAL_ERROR "LEVELDB_RANGE_BACKEND must be PTHREAD or OPENMP")
+endif()
+
+# PP_final: block execution is independent of the frozen range backend.
+set(LEVELDB_BLOCK_BACKEND "PTHREAD" CACHE STRING "Block backend: PTHREAD or OPENMP")
+set_property(CACHE LEVELDB_BLOCK_BACKEND PROPERTY STRINGS PTHREAD OPENMP)
+if(LEVELDB_BLOCK_BACKEND STREQUAL "OPENMP")
+  find_package(OpenMP REQUIRED COMPONENTS CXX)
+  target_link_libraries(leveldb OpenMP::OpenMP_CXX)
+  target_compile_definitions(leveldb PUBLIC LEVELDB_BLOCK_OPENMP=1)
+elseif(LEVELDB_BLOCK_BACKEND STREQUAL "PTHREAD")
+  target_compile_definitions(leveldb PUBLIC LEVELDB_BLOCK_OPENMP=0)
+else()
+  message(FATAL_ERROR "LEVELDB_BLOCK_BACKEND must be PTHREAD or OPENMP")
+endif()
+
 add_executable(leveldbutil
   "db/leveldbutil.cc"
 )
@@ -364,6 +390,47 @@ if(LEVELDB_BUILD_TESTS)
   endif(NOT HAVE_CXX17_HAS_INCLUDE)
 
   add_test(NAME "leveldb_tests" COMMAND "leveldb_tests")
+
+  # PP_final: deterministic execution/progress tests, separate runtime processes.
+  if(NOT BUILD_SHARED_LIBS)
+    # PP_final: block tests share the exact library and runtime compile flags.
+    add_executable(block_backend_tests "table/block_backend_test.cc")
+    target_link_libraries(block_backend_tests leveldb gtest gtest_main)
+    target_compile_definitions(block_backend_tests PRIVATE ${LEVELDB_PLATFORM_NAME}=1)
+    add_test(NAME block_backend_tests COMMAND block_backend_tests
+      --gtest_filter=-BlockBackendTest.LimitedTeamRejectsBeforeSubmit)
+    set_tests_properties(block_backend_tests PROPERTIES TIMEOUT 180)
+    if(LEVELDB_BLOCK_BACKEND STREQUAL "OPENMP")
+      add_test(NAME block_backend_thread_limit COMMAND block_backend_tests
+        --gtest_filter=BlockBackendTest.LimitedTeamRejectsBeforeSubmit)
+      set_tests_properties(block_backend_thread_limit PROPERTIES TIMEOUT 60
+        ENVIRONMENT "OMP_THREAD_LIMIT=1;OMP_DYNAMIC=FALSE;STEP14_LIMIT_TEST=1")
+      # PP_final: dynamic/limited admission must also reject before any output.
+      add_test(NAME block_backend_dynamic_limit COMMAND block_backend_tests
+        --gtest_filter=BlockBackendTest.LimitedTeamRejectsBeforeSubmit)
+      set_tests_properties(block_backend_dynamic_limit PROPERTIES TIMEOUT 60
+        ENVIRONMENT "OMP_THREAD_LIMIT=1;OMP_DYNAMIC=TRUE;STEP14_LIMIT_TEST=1")
+    endif()
+    add_executable(range_backend_tests "db/range_backend_test.cc")
+    target_link_libraries(range_backend_tests leveldb gtest gtest_main)
+    target_compile_definitions(range_backend_tests PRIVATE ${LEVELDB_PLATFORM_NAME}=1)
+    add_test(NAME range_backend_tests COMMAND range_backend_tests)
+    set_tests_properties(range_backend_tests PROPERTIES TIMEOUT 180)
+    if(LEVELDB_RANGE_BACKEND STREQUAL "OPENMP")
+      add_test(NAME range_backend_thread_limit COMMAND range_backend_tests
+        --gtest_filter=RangeBackendTest.InsufficientTeamFailsBeforeWork)
+      set_tests_properties(range_backend_thread_limit PROPERTIES TIMEOUT 60
+        ENVIRONMENT "OMP_THREAD_LIMIT=1;OMP_DYNAMIC=FALSE;STEP12_EXPECT_TEAM_REJECT=1")
+      add_test(NAME range_backend_dynamic_limit COMMAND range_backend_tests
+        --gtest_filter=RangeBackendTest.DynamicTeamEitherCompleteOrRejectsBeforeWork)
+      set_tests_properties(range_backend_dynamic_limit PROPERTIES TIMEOUT 60
+        ENVIRONMENT "OMP_THREAD_LIMIT=2;OMP_DYNAMIC=TRUE;STEP12_DYNAMIC_TEST=1")
+      add_test(NAME range_backend_dynamic COMMAND range_backend_tests
+        --gtest_filter=RangeBackendTest.DynamicTeamEitherCompleteOrRejectsBeforeWork)
+      set_tests_properties(range_backend_dynamic PROPERTIES TIMEOUT 60
+        ENVIRONMENT "OMP_DYNAMIC=TRUE;STEP12_DYNAMIC_TEST=1")
+    endif()
+  endif()
 
   function(leveldb_test test_file)
     get_filename_component(test_target_name "${test_file}" NAME_WE)
